@@ -1,7 +1,3 @@
-#[cfg(feature = "watch")]
-use crate::live;
-#[cfg(feature = "view")]
-use crate::view;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -14,9 +10,7 @@ The Great Wave — ASIC timing diagrams in a text language people and agents can
 
 Usage: tgw [OPTIONS] [INPUT]
 
-Renders a .tgw diagram to SVG. With --watch or --view, tgw keeps running
-and brings the output file, and the window, up to date every time INPUT
-is saved.
+Renders a .tgw diagram to SVG.
 
 Arguments:
   INPUT                Diagram to read (.tgw); omit or use - for stdin
@@ -26,31 +20,11 @@ Options:
   -o, --output PATH    Write output to a file; omit or use - for stdout
       --convert        Reprint input as canonical .tgw text
   -t, --indent N       Indent SVG output by N spaces (default: compact)
-  -w, --watch          Keep running and rewrite OUTPUT whenever INPUT is saved
-      --view           Open a window that redraws whenever INPUT is saved;
-                       with -o, OUTPUT is rewritten on every save as well
   -h, --help           Show this help
   -v, --version        Show version
 
-Live mode:
-  --watch and --view need an INPUT file; --watch also needs -o PATH. OUTPUT
-  holds the same bytes a one-off `tgw INPUT -o OUTPUT` writes, is replaced in
-  one step, and is left alone when nothing changed. A syntax error or a missing
-  INPUT keeps the last good picture and output and is reported as
-  path:line:col until the next good save.
-
-  In the window, signal names stay fixed while the waveforms scroll: use the
-  wheel or trackpad, hold Shift to scroll sideways, or drag a scrollbar.
-  The window follows the system appearance. Ctrl-Shift-L switches between
-  the default light and default dark colors (Command-Shift-L on macOS) and
-  keeps that choice. Ctrl-W or Ctrl-Q closes it (Cmd-W or Cmd-Q on macOS).
-  --watch runs until Ctrl-C.
-
 Examples:
   tgw diagram.tgw -o diagram.svg
-  tgw diagram.tgw -o diagram.svg --view
-  tgw diagram.tgw -o diagram.svg --watch
-  tgw diagram.tgw --view
   tgw diagram.tgw --convert
   tgw < diagram.tgw > diagram.svg
 
@@ -85,23 +59,11 @@ struct Options {
     output: Option<PathBuf>,
     indent: u8,
     action: Action,
-    watch: bool,
-    view: bool,
-}
-
-fn help() -> String {
-    let mut text = String::from(HELP);
-    if cfg!(not(feature = "watch")) {
-        text.push_str("\nThis build renders only; --watch and --view need the default features.\n");
-    } else if cfg!(not(feature = "view")) {
-        text.push_str("\nThis build has no window; --view needs the `view` feature.\n");
-    }
-    text
 }
 
 /// Run the command-line interface using process arguments and standard I/O.
-/// Applications normally use [`crate::Diagram`], [`crate::render`], or the
-/// optional live APIs instead. Does not call `process::exit`.
+/// Applications normally use [`crate::Diagram`] or [`crate::render`] instead.
+/// Does not call `process::exit`.
 pub fn run_cli() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -118,8 +80,6 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
         output: None,
         indent: 0,
         action: Action::Render,
-        watch: false,
-        view: false,
     };
     let mut args = args.into_iter();
     let mut positional_only = false;
@@ -144,8 +104,6 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
                     return Ok(config);
                 }
                 "--convert" if inline.is_none() => config.action = Action::Convert,
-                "-w" | "--watch" if inline.is_none() => config.watch = true,
-                "--view" if inline.is_none() => config.view = true,
                 "-i" | "--input" | "-o" | "--output" | "-t" | "--indent" => {
                     let value = match inline {
                         Some(value) => OsString::from(value),
@@ -185,33 +143,15 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
             config.input = Some(arg.into());
         }
     }
-    if config.watch || config.view {
-        let is_file = |path: &Option<PathBuf>| path.as_ref().is_some_and(|p| p.as_os_str() != "-");
-        if config.action == Action::Convert {
-            return Err("--convert cannot be combined with --watch or --view".into());
-        }
-        if !is_file(&config.input) {
-            return Err("--watch and --view need an input file, not stdin".into());
-        }
-        if config.output.is_some() && !is_file(&config.output) {
-            return Err("--watch and --view write to a file, not stdout".into());
-        }
-        if !config.view && config.output.is_none() {
-            return Err("--watch needs -o PATH".into());
-        }
-    }
     Ok(config)
 }
 
 fn run() -> Result<(), String> {
     let options = options(env::args_os().skip(1))?;
     match options.action {
-        Action::Help => return stdout(help().as_bytes()),
+        Action::Help => return stdout(HELP.as_bytes()),
         Action::Version => return stdout(format!("{}\n", tgw::VERSION).as_bytes()),
         _ => {}
-    }
-    if options.watch || options.view {
-        return live(options);
     }
     if options.action == Action::Render {
         if let (Some(input), Some(output)) = (
@@ -263,28 +203,8 @@ fn run() -> Result<(), String> {
     }
 }
 
-#[cfg(feature = "watch")]
-fn live(options: Options) -> Result<(), String> {
-    let input = options
-        .input
-        .ok_or("--watch and --view need an input file")?;
-    let job = live::Job::new(input, options.output, options.indent)?;
-    if options.view {
-        #[cfg(feature = "view")]
-        return view::run(job);
-        #[cfg(not(feature = "view"))]
-        return Err("--view needs a build with the `view` feature, which is on by default".into());
-    }
-    live::follow(job)
-}
-
-#[cfg(not(feature = "watch"))]
-fn live(_: Options) -> Result<(), String> {
-    Err("--watch and --view need a build with the default features".into())
-}
-
 /// The bytes `tgw INPUT -o OUTPUT` writes for a rendered diagram.
-pub(crate) fn render_file(source: &str, indent: u8) -> Result<Vec<u8>, tgw::Error> {
+fn render_file(source: &str, indent: u8) -> Result<Vec<u8>, tgw::Error> {
     let mut output = Vec::new();
     tgw::render_opts(source, &mut output, indent)?;
     terminate(&mut output);
@@ -293,7 +213,7 @@ pub(crate) fn render_file(source: &str, indent: u8) -> Result<Vec<u8>, tgw::Erro
 
 /// True when writing `output` would truncate the diagram, including through a
 /// different path, a symlink, a hard link, or another case on Windows.
-pub(crate) fn same_file(input: &Path, output: &Path) -> bool {
+fn same_file(input: &Path, output: &Path) -> bool {
     if let (Some(left), Some(right)) = (file_identity(input), file_identity(output)) {
         if left == right {
             return true;
@@ -317,7 +237,7 @@ pub(crate) fn same_file(input: &Path, output: &Path) -> bool {
 
 /// Device and file id, so a replaced file is distinct even when its size and
 /// timestamp are unchanged. `None` when the path cannot be opened.
-pub(crate) fn file_identity(path: &Path) -> Option<u128> {
+fn file_identity(path: &Path) -> Option<u128> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -336,7 +256,7 @@ pub(crate) fn file_identity(path: &Path) -> Option<u128> {
 }
 
 /// Path equality, ignoring ASCII-and-Unicode case on Windows.
-pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
+fn paths_equal(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
         windows_paths_equal(left, right)
@@ -443,7 +363,7 @@ fn windows_paths_equal(left: &Path, right: &Path) -> bool {
     order == CSTR_EQUAL
 }
 
-pub(crate) fn terminate(output: &mut Vec<u8>) {
+fn terminate(output: &mut Vec<u8>) {
     if !output.ends_with(b"\n") {
         output.push(b'\n');
     }
@@ -457,7 +377,7 @@ fn stdout(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-pub(crate) fn diagnostic(label: &str, source: &str, error: &tgw::Error) -> String {
+fn diagnostic(label: &str, source: &str, error: &tgw::Error) -> String {
     let mut offset = error.offset.min(source.len());
     while !source.is_char_boundary(offset) {
         offset -= 1;
@@ -546,26 +466,9 @@ mod tests {
             vec!["--indent=256"],
             vec!["--unknown"],
             vec!["--convert=yes"],
-        ] {
-            assert!(parse(&args).is_err(), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn live_mode_needs_a_file_to_watch_and_a_file_to_write() {
-        let watch = parse(&["a.tgw", "-o", "a.svg", "--watch"]).unwrap();
-        assert!(watch.watch && !watch.view);
-        let view = parse(&["--view", "a.tgw"]).unwrap();
-        assert!(view.view && view.output.is_none());
-        assert!(parse(&["-w", "--view", "-i", "a.tgw", "-o", "a.svg", "-t", "2"]).is_ok());
-        for args in [
-            vec!["a.tgw", "--watch"],
-            vec!["--watch", "-o", "a.svg"],
-            vec!["-", "--view"],
-            vec!["a.tgw", "-o", "-", "--watch"],
-            vec!["a.tgw", "--view", "-o", "-"],
-            vec!["a.tgw", "--convert", "-o", "b.tgw", "--watch"],
-            vec!["a.tgw", "--view=yes"],
+            vec!["--watch"],
+            vec!["--view"],
+            vec!["-w"],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
@@ -573,26 +476,25 @@ mod tests {
 
     #[test]
     fn help_documents_every_option() {
-        let text = help();
         for flag in [
             "--input",
             "--output",
             "--convert",
             "--indent",
-            "--watch",
-            "--view",
             "--help",
             "--version",
         ] {
-            assert!(text.contains(flag), "{flag}");
+            assert!(HELP.contains(flag), "{flag}");
         }
-        assert!(parse(&["--help", "--watch"]).unwrap().action == Action::Help);
-        assert!(text.contains("people and agents"));
-        assert!(text.contains("name: wave => labels ; node="));
-        assert!(text.contains("p n P N h l H L 0 1 x d u z = 2-9"));
-        assert!(text.contains("[setup]"));
-        assert!(text.contains("@edge setup~>hold \"tSU\""));
-        assert!(text.contains("A # comment"));
+        assert!(!HELP.contains("--watch"));
+        assert!(!HELP.contains("--view"));
+        assert!(parse(&["--help", "--unknown"]).unwrap().action == Action::Help);
+        assert!(HELP.contains("people and agents"));
+        assert!(HELP.contains("name: wave => labels ; node="));
+        assert!(HELP.contains("p n P N h l H L 0 1 x d u z = 2-9"));
+        assert!(HELP.contains("[setup]"));
+        assert!(HELP.contains("@edge setup~>hold \"tSU\""));
+        assert!(HELP.contains("A # comment"));
     }
 
     #[test]

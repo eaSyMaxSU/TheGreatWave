@@ -199,58 +199,58 @@ pub(crate) fn parse(source: &str) -> Result<Doc, Error> {
             doc.lanes.push(spacer);
             continue;
         }
-        let colon = find_outside(line, ":")
+        let colon = find_outside_colon(line)
             .ok_or_else(|| error("expected name: waveform (or an @directive)"))?;
         let name = text(line[..colon].trim(), at)?;
         let after_colon = colon + 1;
         let after = &line[after_colon..];
         let body_pad = after.len() - after.trim_start().len();
         let body = after.trim();
-        let mut parts = split_outside(body, ';');
-        let body = parts.next().unwrap_or("").trim();
-        let (wave_raw, data) = if let Some(pos) = find_outside(body, "=>") {
-            (&body[..pos], Some(&body[pos + 2..]))
+        let (first_part, rest_parts) = match find_outside_arrow_or_semi(body) {
+            (arrow, Some(semi)) => ((&body[..semi], arrow), Some(&body[semi + 1..])),
+            (arrow, None) => ((body, arrow), None),
+        };
+        let (part0, arrow_pos) = first_part;
+        let part0_trim_start = part0.len() - part0.trim_start().len();
+        let part0_trimmed = part0.trim();
+        let (wave_raw, data) = if let Some(pos) = arrow_pos {
+            let rel = pos.saturating_sub(part0_trim_start);
+            (&part0_trimmed[..rel], Some(&part0_trimmed[rel + 2..]))
         } else {
-            (body, None)
+            (part0_trimmed, None)
         };
         let wave_pad = wave_raw.len() - wave_raw.trim_start().len();
         let wave = wave_raw.trim();
-        let wave_at = at + after_colon + body_pad + wave_pad;
+        let wave_at = at + after_colon + body_pad + part0_trim_start + wave_pad;
         let body = if let Some(path) = wave.strip_prefix("path ") {
             Body::Path(text(path.trim(), wave_at)?)
         } else if wave.is_empty() {
             Body::None
         } else {
             let quoted = wave.starts_with(['\'', '"']);
-            let mut compact = text(wave, wave_at)?;
-            let mut spaced = false;
-            for (i, byte) in compact.bytes().enumerate() {
-                if byte == b'.' {
-                    continue;
+            if quoted {
+                let mut compact = text(wave, wave_at)?;
+                let spaced = validate_wave_bytes(compact.as_bytes(), &compact, wave_at, true)?;
+                if spaced {
+                    compact.retain(|c| !c.is_ascii_whitespace());
                 }
-                if byte.is_ascii_whitespace() {
-                    spaced = true;
-                    continue;
-                }
-                if !matches!(
-                    byte,
-                    b'p' | b'n' | b'P' | b'N' | b'h' | b'l' | b'H' | b'L' | b'0'
-                        ..=b'9' | b'x' | b'd' | b'u' | b'z' | b'=' | b'|' | b'<' | b'>'
-                ) {
-                    let c = compact[i..].chars().next().unwrap();
-                    // A quoted wave is unescaped before this scan, so the
-                    // source column of an escape is the opening quote.
-                    let offset = if quoted { wave_at } else { wave_at + i };
-                    return Err(err(
-                        offset,
-                        &format!("unknown wave symbol {c:?}; expected {WAVE_SYMBOLS}"),
-                    ));
-                }
+                Body::Wave(compact)
+            } else {
+                let bytes = wave.as_bytes();
+                let spaced = validate_wave_bytes(bytes, wave, wave_at, false)?;
+                let compact = if spaced {
+                    let mut out = Vec::with_capacity(bytes.len());
+                    for &b in bytes {
+                        if !b.is_ascii_whitespace() {
+                            out.push(b);
+                        }
+                    }
+                    String::from_utf8(out).expect("validated ASCII wave")
+                } else {
+                    wave.to_string()
+                };
+                Body::Wave(compact)
             }
-            if spaced {
-                compact.retain(|c| !c.is_ascii_whitespace());
-            }
-            Body::Wave(compact)
         };
         let mut lane = lane(
             if name.is_empty() { " ".into() } else { name },
@@ -264,43 +264,45 @@ pub(crate) fn parse(source: &str) -> Result<Doc, Error> {
                 .collect();
         }
         let mut seen = 0_u8;
-        for option in parts {
-            let option = option.trim();
-            let option_at = byte_at(line, at, option);
-            let Some((key, value)) = option.split_once('=') else {
-                return Err(err(option_at, "lane options use ; key=value"));
-            };
-            let key = key.trim();
-            let value = value.trim();
-            let key_at = byte_at(line, at, key);
-            let value_at = byte_at(line, at, value);
-            let bit = match key {
-                "period" => 1,
-                "phase" => 2,
-                "node" => 4,
-                "over" => 8,
-                "under" => 16,
-                _ => return Err(err(key_at, &format!("unknown lane option {key:?}"))),
-            };
-            if seen & bit != 0 {
-                return Err(err(key_at, &format!("duplicate lane option {key:?}")));
-            }
-            seen |= bit;
-            match key {
-                "period" => {
-                    lane.period = number(value, value_at, 0.0, 1e15)?;
-                    if lane.period == 0.0 {
-                        return Err(err(value_at, "period must be positive"));
+        if let Some(rest) = rest_parts {
+            for option in split_outside_semi(rest) {
+                let option = option.trim();
+                let option_at = byte_at(line, at, option);
+                let Some((key, value)) = option.split_once('=') else {
+                    return Err(err(option_at, "lane options use ; key=value"));
+                };
+                let key = key.trim();
+                let value = value.trim();
+                let key_at = byte_at(line, at, key);
+                let value_at = byte_at(line, at, value);
+                let bit = match key {
+                    "period" => 1,
+                    "phase" => 2,
+                    "node" => 4,
+                    "over" => 8,
+                    "under" => 16,
+                    _ => return Err(err(key_at, &format!("unknown lane option {key:?}"))),
+                };
+                if seen & bit != 0 {
+                    return Err(err(key_at, &format!("duplicate lane option {key:?}")));
+                }
+                seen |= bit;
+                match key {
+                    "period" => {
+                        lane.period = number(value, value_at, 0.0, 1e15)?;
+                        if lane.period == 0.0 {
+                            return Err(err(value_at, "period must be positive"));
+                        }
                     }
+                    "phase" => lane.phase = number(value, value_at, -1e15, 1e15)?,
+                    "node" => {
+                        lane.node = Some(text(value, value_at)?);
+                        lane.node_at = value_at;
+                    }
+                    "over" => lane.over = Some(text(value, value_at)?),
+                    "under" => lane.under = Some(text(value, value_at)?),
+                    _ => unreachable!(),
                 }
-                "phase" => lane.phase = number(value, value_at, -1e15, 1e15)?,
-                "node" => {
-                    lane.node = Some(text(value, value_at)?);
-                    lane.node_at = value_at;
-                }
-                "over" => lane.over = Some(text(value, value_at)?),
-                "under" => lane.under = Some(text(value, value_at)?),
-                _ => unreachable!(),
             }
         }
         lane.leading = remark.leading;
@@ -418,9 +420,9 @@ fn tick(s: &str, at: usize) -> Result<Tick, Error> {
     })
 }
 
-pub(crate) struct Raw {
+pub(crate) struct Raw<'a> {
     pub indent: usize,
-    pub text: String,
+    pub text: &'a str,
     pub at: usize,
     pub leading: Vec<String>,
     pub trailing: Option<String>,
@@ -428,7 +430,7 @@ pub(crate) struct Raw {
 
 /// Collect chart lines, attaching comments to the next construct. A final
 /// empty line carries comments that have no following construct.
-pub(crate) fn raw_lines(source: &str) -> Result<Vec<Raw>, Error> {
+pub(crate) fn raw_lines(source: &str) -> Result<Vec<Raw<'_>>, Error> {
     let mut lines = Vec::new();
     let mut pending = Vec::new();
     let mut offset = 0;
@@ -443,11 +445,14 @@ pub(crate) fn raw_lines(source: &str) -> Result<Vec<Raw>, Error> {
             }
             continue;
         }
-        let indent = code.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+        let indent = code
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
         let start = code.len() - code.trim_start().len();
         lines.push(Raw {
             indent,
-            text: trimmed.to_string(),
+            text: trimmed,
             at: at + start,
             leading: std::mem::take(&mut pending),
             trailing: comment,
@@ -456,7 +461,7 @@ pub(crate) fn raw_lines(source: &str) -> Result<Vec<Raw>, Error> {
     if !pending.is_empty() {
         lines.push(Raw {
             indent: 0,
-            text: String::new(),
+            text: "",
             at: offset,
             leading: pending,
             trailing: None,
@@ -465,44 +470,166 @@ pub(crate) fn raw_lines(source: &str) -> Result<Vec<Raw>, Error> {
     Ok(lines)
 }
 
+// 0 = invalid, 1 = valid wave symbol, 2 = ASCII whitespace.
+const WAVE_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let syms = b"pnPNhlHL0123456789xduz=.|<>";
+    let mut i = 0;
+    while i < syms.len() {
+        t[syms[i] as usize] = 1;
+        i += 1;
+    }
+    t[b' ' as usize] = 2;
+    t[b'\t' as usize] = 2;
+    t[b'\n' as usize] = 2;
+    t[b'\r' as usize] = 2;
+    t[0x0c] = 2;
+    t
+};
+
+const DOTS_8: u64 = u64::from_ne_bytes([b'.'; 8]);
+
+#[inline]
+fn is_8_digits(word: u64) -> bool {
+    (word & 0xf0f0_f0f0_f0f0_f0f0) == 0x3030_3030_3030_3030
+        && (word.wrapping_add(0x4646_4646_4646_4646) & 0x8080_8080_8080_8080) == 0
+}
+
+#[inline]
+fn validate_wave_bytes(
+    bytes: &[u8],
+    full: &str,
+    wave_at: usize,
+    quoted: bool,
+) -> Result<bool, Error> {
+    let mut spaced = false;
+    let mut i = 0;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if word == DOTS_8 || is_8_digits(word) {
+            i += 8;
+            continue;
+        }
+        let end = i + 8;
+        while i < end {
+            let cls = WAVE_CLASS[bytes[i] as usize];
+            if cls == 1 {
+                i += 1;
+            } else if cls == 2 {
+                spaced = true;
+                i += 1;
+            } else {
+                return Err(wave_sym_err(full, i, wave_at, quoted));
+            }
+        }
+    }
+    while i < len {
+        let cls = WAVE_CLASS[bytes[i] as usize];
+        if cls == 1 {
+            i += 1;
+        } else if cls == 2 {
+            spaced = true;
+            i += 1;
+        } else {
+            return Err(wave_sym_err(full, i, wave_at, quoted));
+        }
+    }
+    Ok(spaced)
+}
+
+#[cold]
+fn wave_sym_err(full: &str, i: usize, wave_at: usize, quoted: bool) -> Error {
+    let c = full[i..].chars().next().unwrap();
+    let offset = if quoted { wave_at } else { wave_at + i };
+    err(
+        offset,
+        &format!("unknown wave symbol {c:?}; expected {WAVE_SYMBOLS}"),
+    )
+}
+
+pub(crate) fn first_code_line(source: &str) -> Option<&str> {
+    let mut offset = 0;
+    for raw in source.split_inclusive('\n') {
+        let at = offset;
+        offset += raw.len();
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Only diagram headers (@gtl, @hls, @asm) start with '@'. Avoid scanning
+        // a huge wave line just to confirm it does not begin with '@'.
+        if !trimmed.starts_with('@') {
+            return Some(trimmed);
+        }
+        let (code, _) = split_comment(raw, at).ok()?;
+        let line = code.trim();
+        if !line.is_empty() {
+            return Some(line);
+        }
+    }
+    None
+}
+
 // All separators/comments are recognized outside quoted strings only.
 pub(crate) fn split_comment(s: &str, at: usize) -> Result<(&str, Option<String>), Error> {
-    let hash = if !s.contains('\'') && !s.contains('"') {
-        s.find('#')
-    } else {
-        let mut quote = None;
-        let mut escaped = false;
-        let mut found = None;
-        for (i, c) in s.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if quote.is_some() && c == '\\' {
-                escaped = true;
-                continue;
-            }
-            if quote == Some(c) {
-                quote = None;
-            } else if quote.is_none() {
-                if c == '#' {
-                    found = Some(i);
-                    break;
-                }
-                if c == '\'' || c == '"' {
-                    quote = Some(c);
-                }
-            }
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut found = None;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if word == DOTS_8 || is_8_digits(word) {
+            i += 8;
+            continue;
         }
-        if quote.is_some() {
-            return Err(err(
-                at + s.len().saturating_sub(1),
-                "unterminated quoted string",
-            ));
+        let end = i + 8;
+        while i < end {
+            let b = bytes[i];
+            if b == b'#' {
+                found = Some(i);
+                i = len;
+                break;
+            }
+            if b == b'\'' || b == b'"' {
+                found = scan_comment_quoted(bytes, i, at)?;
+                i = len;
+                break;
+            }
+            i += 1;
         }
-        found
-    };
-    let Some(index) = hash else {
+    }
+    while i < len {
+        let b = bytes[i];
+        if b == b'#' {
+            found = Some(i);
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            found = scan_comment_quoted(bytes, i, at)?;
+            break;
+        }
+        i += 1;
+    }
+    let Some(index) = found else {
         return Ok((s, None));
     };
     let body = s[index + 1..]
@@ -511,48 +638,165 @@ pub(crate) fn split_comment(s: &str, at: usize) -> Result<(&str, Option<String>)
         .to_string();
     Ok((&s[..index], Some(body)))
 }
-fn find_outside(s: &str, needle: &str) -> Option<usize> {
-    if !s.contains('\'') && !s.contains('"') {
-        let position = s.find(needle)?;
-        if needle != ":" || !s[..position].contains('[') {
-            return Some(position);
-        }
-    }
-    let mut brackets = 0_u32;
-    let mut quote = None;
+
+#[cold]
+fn scan_comment_quoted(bytes: &[u8], start: usize, at: usize) -> Result<Option<usize>, Error> {
+    let len = bytes.len();
+    let mut quote = bytes[start];
     let mut escaped = false;
-    for (i, c) in s.char_indices() {
+    let mut i = start + 1;
+    while i < len {
+        let c = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if quote != 0 {
+            if c == b'\\' {
+                escaped = true;
+            } else if c == quote {
+                quote = 0;
+            }
+        } else if c == b'#' {
+            return Ok(Some(i));
+        } else if c == b'\'' || c == b'"' {
+            quote = c;
+        }
+        i += 1;
+    }
+    if quote != 0 {
+        return Err(err(
+            at + len.saturating_sub(1),
+            "unterminated quoted string",
+        ));
+    }
+    Ok(None)
+}
+
+#[inline]
+fn find_outside_colon(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut brackets = 0_u32;
+    let mut quote = 0_u8;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        if quote.is_some() && c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none() {
-            if c == '\'' || c == '"' {
-                quote = Some(c);
-            } else if needle == ":" && c == '[' {
-                brackets = brackets.saturating_add(1);
-            } else if needle == ":" && c == ']' {
-                brackets = brackets.saturating_sub(1);
-            } else if brackets == 0 && s[i..].starts_with(needle) {
-                return Some(i);
+        if quote != 0 {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                quote = 0;
             }
+        } else if b == b':' && brackets == 0 {
+            return Some(i);
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+        } else if b == b'[' {
+            brackets = brackets.saturating_add(1);
+        } else if b == b']' {
+            brackets = brackets.saturating_sub(1);
         }
     }
     None
 }
-fn split_outside(s: &str, separator: char) -> impl Iterator<Item = &str> {
+
+#[inline]
+fn find_outside_semi(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut quote = 0_u8;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < len {
+        if quote == 0 && i + 8 <= len {
+            let word = u64::from_ne_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            if word == DOTS_8 || is_8_digits(word) {
+                i += 8;
+                continue;
+            }
+        }
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if quote != 0 {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                quote = 0;
+            }
+        } else if b == b';' {
+            return Some(i);
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_outside_arrow_or_semi(s: &str) -> (Option<usize>, Option<usize>) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut quote = 0_u8;
+    let mut escaped = false;
+    let mut arrow = None;
+    let mut i = 0;
+    while i < len {
+        if quote == 0 && i + 8 <= len {
+            let word = u64::from_ne_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            if word == DOTS_8 || is_8_digits(word) {
+                i += 8;
+                continue;
+            }
+        }
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if quote != 0 {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                quote = 0;
+            }
+        } else if b == b';' {
+            return (arrow, Some(i));
+        } else if arrow.is_none() && b == b'=' && i + 1 < len && bytes[i + 1] == b'>' {
+            arrow = Some(i);
+            i += 1;
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+        }
+        i += 1;
+    }
+    (arrow, None)
+}
+
+fn split_outside_semi(s: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(s);
-    let separator = separator.to_string();
     std::iter::from_fn(move || {
         let current = rest?;
-        if let Some(i) = find_outside(current, &separator) {
-            rest = Some(&current[i + separator.len()..]);
+        if let Some(i) = find_outside_semi(current) {
+            rest = Some(&current[i + 1..]);
             Some(&current[..i])
         } else {
             rest = None;
@@ -575,33 +819,83 @@ pub(crate) fn text(s: &str, at: usize) -> Result<String, Error> {
 /// HLS and GTL use this distinction to keep quoted integers as names.
 pub(crate) fn tokens(s: &str, at: usize) -> Result<Vec<Cow<'_, str>>, Error> {
     let mut result = Vec::new();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut i = 0;
-    while i < s.len() {
-        let c = s[i..].chars().next().unwrap();
-        if c.is_whitespace() {
-            i += c.len_utf8();
-            continue;
-        }
-        if c != '\'' && c != '"' {
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b != b'\'' && b != b'"' {
+                let start = i;
+                i += 1;
+                while i < len {
+                    let nb = bytes[i];
+                    if nb < 0x80 {
+                        if nb.is_ascii_whitespace() {
+                            break;
+                        }
+                        i += 1;
+                    } else {
+                        let c = s[i..].chars().next().unwrap();
+                        if c.is_whitespace() {
+                            break;
+                        }
+                        i += c.len_utf8();
+                    }
+                }
+                result.push(Cow::Borrowed(&s[start..i]));
+                continue;
+            }
+        } else {
+            let c = s[i..].chars().next().unwrap();
+            if c.is_whitespace() {
+                i += c.len_utf8();
+                continue;
+            }
             let start = i;
-            while i < s.len() && !s[i..].chars().next().unwrap().is_whitespace() {
-                i += s[i..].chars().next().unwrap().len_utf8();
+            i += c.len_utf8();
+            while i < len {
+                let nb = bytes[i];
+                if nb < 0x80 {
+                    if nb.is_ascii_whitespace() {
+                        break;
+                    }
+                    i += 1;
+                } else {
+                    let nc = s[i..].chars().next().unwrap();
+                    if nc.is_whitespace() {
+                        break;
+                    }
+                    i += nc.len_utf8();
+                }
             }
             result.push(Cow::Borrowed(&s[start..i]));
             continue;
         }
-        let quote = c;
+        let quote = b;
         i += 1;
         let mut value = String::new();
         let mut closed = false;
-        while i < s.len() {
-            let c = s[i..].chars().next().unwrap();
-            i += c.len_utf8();
+        let mut seg_start = i;
+        while i < len {
+            let c = bytes[i];
             if c == quote {
+                if seg_start < i {
+                    value.push_str(&s[seg_start..i]);
+                }
+                i += 1;
                 closed = true;
                 break;
             }
-            if c == '\\' {
+            if c == b'\\' {
+                if seg_start < i {
+                    value.push_str(&s[seg_start..i]);
+                }
+                i += 1;
                 let escaped = s[i..]
                     .chars()
                     .next()
@@ -622,15 +916,24 @@ pub(crate) fn tokens(s: &str, at: usize) -> Result<Vec<Cow<'_, str>>, Error> {
                         ))
                     }
                 });
+                seg_start = i;
             } else {
-                value.push(c);
+                i += 1;
             }
         }
         if !closed {
             return Err(err(at + i, "unterminated quoted string"));
         }
-        if i < s.len() && !s[i..].chars().next().unwrap().is_whitespace() {
-            return Err(err(at + i, "quoted labels must be separated by whitespace"));
+        if i < len {
+            let next = bytes[i];
+            let is_ws = if next < 0x80 {
+                next.is_ascii_whitespace()
+            } else {
+                s[i..].chars().next().unwrap().is_whitespace()
+            };
+            if !is_ws {
+                return Err(err(at + i, "quoted labels must be separated by whitespace"));
+            }
         }
         result.push(Cow::Owned(value));
     }

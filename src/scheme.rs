@@ -1,19 +1,13 @@
-//! One palette for the diagram and the window around it.
+//! Color palettes for rendered SVG diagrams.
 //!
-//! [`LIGHT`] is the picture a file render writes. [`DARK`] is the same diagram
-//! with those roles repainted. The emitter writes the colors directly, so a
-//! saved SVG stays on the light palette and the window does not scan for hex.
+//! [`LIGHT`] is the default palette written by [`crate::render`]. [`DARK`]
+//! repaints the same roles for dark surfaces via [`crate::render_themed`].
 
 /// Named colors for one appearance. Paint fields are the exact tokens written
 /// into attributes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Scheme {
     pub name: &'static str,
-    pub background: u32,
-    pub status_background: u32,
-    pub status_text: u32,
-    pub scroll_track: u32,
-    pub scroll_thumb: u32,
     /// Page, gap knockout, label pills, and gap backdrops.
     pub paper: &'static str,
     /// Strokes written as `#000`.
@@ -77,14 +71,9 @@ pub struct Scheme {
     pub out_fill: &'static str,
 }
 
-/// The palette the file writer uses.
+/// The default light palette.
 pub static LIGHT: Scheme = Scheme {
     name: "default light",
-    background: 0xffffff,
-    status_background: 0xfef2f2,
-    status_text: 0x991b1b,
-    scroll_track: 0xe2e8f0,
-    scroll_thumb: 0x94a3b8,
     paper: "#fff",
     ink: "#000",
     ink_full: "#000000",
@@ -131,14 +120,9 @@ pub static LIGHT: Scheme = Scheme {
     out_fill: "#fff1f2",
 };
 
-/// The same roles as [`LIGHT`], for a dark window.
+/// The same roles as [`LIGHT`], for dark backgrounds.
 pub static DARK: Scheme = Scheme {
     name: "default dark",
-    background: 0x10151f,
-    status_background: 0x3f1d1d,
-    status_text: 0xfecaca,
-    scroll_track: 0x1e293b,
-    scroll_thumb: 0x64748b,
     paper: "#10151f",
     ink: "#e7edf4",
     ink_full: "#e7edf4",
@@ -185,22 +169,7 @@ pub static DARK: Scheme = Scheme {
     out_fill: "#361722",
 };
 
-pub static ALL: &[&Scheme] = &[&LIGHT, &DARK];
-
 impl Scheme {
-    pub fn next(&self) -> &'static Scheme {
-        let index = ALL
-            .iter()
-            .position(|scheme| scheme.name == self.name)
-            .unwrap_or(0);
-        ALL[(index + 1) % ALL.len()]
-    }
-
-    /// The file palette. The window can borrow that SVG instead of painting again.
-    pub fn is_light(&self) -> bool {
-        std::ptr::eq(self, &LIGHT)
-    }
-
     pub fn bus(&self, n: u8) -> &'static str {
         match n {
             3 => self.bus3,
@@ -241,16 +210,6 @@ mod tests {
  a: 01.. ; node=.a.\nb: 0.1. ; node=..b\n@edge a~>b delay\n@gaps | [\n";
 
     #[test]
-    fn schemes_cycle() {
-        assert_eq!(LIGHT.next().name, DARK.name);
-        assert_eq!(DARK.next().name, LIGHT.name);
-        assert!(LIGHT.is_light());
-        assert!(!DARK.is_light());
-        assert_eq!(hex_rgb(DARK.paper), DARK.background);
-        assert_eq!(hex_rgb(LIGHT.paper), LIGHT.background);
-    }
-
-    #[test]
     fn light_render_is_the_file_and_dark_uses_its_own_tokens() {
         let file = crate::render(SAMPLE).unwrap();
         let mut buf = Vec::new();
@@ -273,17 +232,5 @@ mod tests {
             String::from_utf8(out).unwrap()
         };
         assert_eq!(again, dark);
-    }
-
-    fn hex_rgb(token: &str) -> u32 {
-        let hex = token.trim_start_matches('#');
-        let expanded;
-        let digits = if hex.len() == 3 {
-            expanded = hex.chars().flat_map(|ch| [ch, ch]).collect::<String>();
-            expanded.as_str()
-        } else {
-            hex
-        };
-        u32::from_str_radix(digits, 16).unwrap()
     }
 }

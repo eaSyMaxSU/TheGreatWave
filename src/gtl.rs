@@ -4,7 +4,7 @@
 //! legal. The lists are what a later kind with more ports will fill in.
 
 use crate::format::quoted;
-use crate::native::{raw_lines, split_comment, tokens, Raw};
+use crate::native::{raw_lines, tokens, Raw};
 use crate::scan::Remark;
 use crate::Error;
 use std::borrow::Cow;
@@ -122,32 +122,14 @@ pub(crate) struct Notes {
     pub end: Vec<String>,
 }
 
-pub(crate) fn starts_with_gtl(source: &str) -> bool {
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let mut offset = 0;
-    for raw in source.split_inclusive('\n') {
-        let at = offset;
-        offset += raw.len();
-        let Ok((code, _)) = split_comment(raw, at) else {
-            return false;
-        };
-        let line = code.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let rest = line.strip_prefix("@gtl");
-        return rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
-    }
-    false
-}
-
 pub(crate) fn parse(source: &str) -> Result<Netlist, Error> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let lines = raw_lines(source)?;
-    let Some(first) = lines.first() else {
+    let mut lines = lines.into_iter();
+    let Some(first) = lines.next() else {
         return Err(err(0, "@gtl takes no arguments"));
     };
-    if !is_gtl(&first.text) {
+    if !is_gtl(first.text) {
         return Err(err(first.at, "a gate netlist starts with @gtl"));
     }
     if first.text != "@gtl" {
@@ -158,31 +140,31 @@ pub(crate) fn parse(source: &str) -> Result<Netlist, Error> {
         footer: None,
         notes: Notes {
             gtl: Remark {
-                leading: first.leading.clone(),
-                trailing: first.trailing.clone(),
+                leading: first.leading,
+                trailing: first.trailing,
             },
             ..Notes::default()
         },
         gates: Vec::new(),
     };
-    for line in lines.iter().skip(1) {
+    for line in lines {
         if line.text.is_empty() {
-            net.notes.end = line.leading.clone();
+            net.notes.end = line.leading;
             break;
         }
         if let Some(directive) = line.text.strip_prefix('@') {
             if !net.gates.is_empty() {
                 return Err(err(line.at, "directives belong before the gates"));
             }
-            apply_directive(&mut net, directive, line)?;
+            apply_directive(&mut net, directive, &line)?;
             continue;
         }
         if net.gates.len() == MAX_GATES {
             return Err(err(line.at, "netlist exceeds 256 gates"));
         }
-        let mut gate = parse_gate(line)?;
-        gate.leading = line.leading.clone();
-        gate.trailing = line.trailing.clone();
+        let mut gate = parse_gate(&line)?;
+        gate.leading = line.leading;
+        gate.trailing = line.trailing;
         net.gates.push(gate);
     }
     assign_columns(&mut net.gates)?;
@@ -196,7 +178,7 @@ fn is_gtl(text: &str) -> bool {
     rest.is_empty() || rest.starts_with(char::is_whitespace)
 }
 
-fn apply_directive(net: &mut Netlist, directive: &str, line: &Raw) -> Result<(), Error> {
+fn apply_directive(net: &mut Netlist, directive: &str, line: &Raw<'_>) -> Result<(), Error> {
     let (key, value) = directive
         .split_once(char::is_whitespace)
         .unwrap_or((directive, ""));
@@ -242,8 +224,8 @@ fn apply_directive(net: &mut Netlist, directive: &str, line: &Raw) -> Result<(),
     }
 }
 
-fn parse_gate(line: &Raw) -> Result<Gate, Error> {
-    let parts = tokens(&line.text, line.at)?;
+fn parse_gate(line: &Raw<'_>) -> Result<Gate, Error> {
+    let parts = tokens(line.text, line.at)?;
     if parts.is_empty() {
         return Err(err(
             line.at,

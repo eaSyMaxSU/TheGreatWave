@@ -8,9 +8,7 @@
 //! SVG arc geometry: <https://www.w3.org/TR/SVG2/implnote.html#ArcImplementationNotes>.
 #![deny(unsafe_code)]
 
-// The CLI and optional native adapters use the same library, including in tests.
-#[cfg(feature = "view")]
-extern crate gpui_kit as gpui;
+// The CLI and library share the same crate, including in tests.
 extern crate self as tgw;
 
 mod asm;
@@ -35,22 +33,7 @@ mod w;
 mod wave;
 mod width;
 
-#[cfg(all(test, feature = "view"))]
-mod chart_pixels;
-#[cfg(feature = "view")]
-mod layout;
-#[cfg(feature = "watch")]
-pub mod live;
-#[cfg(feature = "view")]
-mod slice;
-#[cfg(feature = "view")]
-pub mod view;
-
-#[cfg(all(test, feature = "watch"))]
-pub(crate) use cli::render_file;
 pub use cli::run_cli;
-#[cfg(feature = "watch")]
-pub(crate) use cli::{diagnostic, file_identity, paths_equal, same_file, terminate};
 pub use width::text_width;
 
 use std::sync::OnceLock;
@@ -99,15 +82,24 @@ enum Picture {
 }
 
 fn parse(source: &str) -> Result<Picture, Error> {
-    if gtl::starts_with_gtl(source) {
-        gtl::parse(source).map(|net| Picture::Gtl(Box::new(net), OnceLock::new()))
-    } else if hls::starts_with_hls(source) {
-        hls::parse(source).map(|schedule| Picture::Hls(Box::new(schedule), OnceLock::new()))
-    } else if asm::starts_with_asm(source) {
-        asm::parse(source).map(|chart| Picture::Asm(Box::new(chart), OnceLock::new()))
-    } else {
-        native::parse(source).map(|doc| Picture::Wave(Box::new(doc), OnceLock::new()))
+    if let Some(first) = native::first_code_line(source) {
+        if let Some(rest) = first.strip_prefix("@gtl") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return gtl::parse(source).map(|net| Picture::Gtl(Box::new(net), OnceLock::new()));
+            }
+        } else if let Some(rest) = first.strip_prefix("@hls") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return hls::parse(source)
+                    .map(|schedule| Picture::Hls(Box::new(schedule), OnceLock::new()));
+            }
+        } else if let Some(rest) = first.strip_prefix("@asm") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return asm::parse(source)
+                    .map(|chart| Picture::Asm(Box::new(chart), OnceLock::new()));
+            }
+        }
     }
+    native::parse(source).map(|doc| Picture::Wave(Box::new(doc), OnceLock::new()))
 }
 
 /// An owned parsed diagram. Layout is computed on the first render and reused
@@ -189,7 +181,7 @@ impl Diagram {
 }
 
 /// Render `source` with `scheme`. File output uses [`render_opts`], which is the
-/// light palette. A dark window calls this for the picture only.
+/// light palette.
 pub fn render_themed(
     source: &str,
     out: &mut Vec<u8>,

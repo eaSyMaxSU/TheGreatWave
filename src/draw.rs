@@ -7,7 +7,7 @@
 //! and text are antialiased.
 
 use crate::scheme::Scheme;
-use crate::w::{prettify, push_esc, push_i64};
+use crate::w::{prettify_in_place, push_esc, push_i64};
 
 pub(crate) const FONT: &str =
     "Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
@@ -16,6 +16,7 @@ pub(crate) const FONT: &str =
 pub(crate) const WIRE: i64 = 2;
 
 /// The root `<svg>`, the paper, and the translated group every picture draws in.
+/// Returns the 3 byte offsets of the document-scoped IDs in `out`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn begin(
     out: &mut Vec<u8>,
@@ -27,10 +28,12 @@ pub(crate) fn begin(
     title: &str,
     desc: &str,
     scheme: &Scheme,
-) {
+) -> [usize; 3] {
     out.extend_from_slice(b"<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"");
     out.extend_from_slice(class.as_bytes());
-    out.extend_from_slice(b"\" role=\"img\" aria-labelledby=\"diagram-title\" width=\"");
+    out.extend_from_slice(b"\" role=\"img\" aria-labelledby=\"");
+    let off0 = out.len();
+    out.extend_from_slice(b"diagram-title\" width=\"");
     push_i64(out, width);
     out.extend_from_slice(b"\" height=\"");
     push_i64(out, height);
@@ -42,13 +45,15 @@ pub(crate) fn begin(
     out.extend_from_slice(FONT.as_bytes());
     out.extend_from_slice(b"\" font-size=\"12\" fill=\"");
     out.extend_from_slice(scheme.text.as_bytes());
-    out.extend_from_slice(b"\" stroke=\"none\"><title id=\"diagram-title\">");
+    out.extend_from_slice(b"\" stroke=\"none\"><title id=\"");
+    let off1 = out.len();
+    out.extend_from_slice(b"diagram-title\">");
     push_esc(out, title);
     out.extend_from_slice(b"</title><desc>");
     push_esc(out, desc);
-    out.extend_from_slice(
-        b"</desc><defs><clipPath id=\"plot-clip\"><rect x=\"0\" y=\"0\" width=\"",
-    );
+    out.extend_from_slice(b"</desc><defs><clipPath id=\"");
+    let off2 = out.len();
+    out.extend_from_slice(b"plot-clip\"><rect x=\"0\" y=\"0\" width=\"");
     push_i64(out, plot.0);
     out.extend_from_slice(b"\" height=\"");
     push_i64(out, plot.1);
@@ -63,16 +68,15 @@ pub(crate) fn begin(
     out.push(b',');
     push_i64(out, margin);
     out.extend_from_slice(b")\">");
+    [off0, off1, off2]
 }
 
 /// Close the picture, scope its ids, and pretty-print it when asked.
-pub(crate) fn finish(out: &mut Vec<u8>, indent: u8) {
+pub(crate) fn finish(out: &mut Vec<u8>, id_offsets: [usize; 3], indent: u8) {
     out.extend_from_slice(b"</g></svg>");
-    crate::emit::scope_ids(out);
+    crate::emit::scope_fixed_ids(out, &id_offsets);
     if indent > 0 {
-        let pretty = prettify(out, indent);
-        out.clear();
-        out.extend_from_slice(&pretty);
+        prettify_in_place(out, indent);
     }
 }
 
@@ -237,9 +241,14 @@ pub(crate) fn circle(out: &mut Vec<u8>, cx: i64, cy: i64, r: i64, fill: &str) {
 }
 
 /// A stroked outline, such as a gate body.
-pub(crate) fn outline(out: &mut Vec<u8>, d: &str, fill: &str, stroke: &str) {
+pub(crate) fn outline(
+    out: &mut Vec<u8>,
+    write_d: impl FnOnce(&mut Vec<u8>),
+    fill: &str,
+    stroke: &str,
+) {
     out.extend_from_slice(b"<path d=\"");
-    out.extend_from_slice(d.as_bytes());
+    write_d(out);
     out.extend_from_slice(b"\" fill=\"");
     out.extend_from_slice(fill.as_bytes());
     out.extend_from_slice(b"\" stroke=\"");
@@ -248,9 +257,13 @@ pub(crate) fn outline(out: &mut Vec<u8>, d: &str, fill: &str, stroke: &str) {
 }
 
 /// The soft shadow of an outline: the caller passes the shape nudged down.
-pub(crate) fn outline_shadow(out: &mut Vec<u8>, d: &str, scheme: &Scheme) {
+pub(crate) fn outline_shadow(
+    out: &mut Vec<u8>,
+    write_d: impl FnOnce(&mut Vec<u8>),
+    scheme: &Scheme,
+) {
     out.extend_from_slice(b"<path d=\"");
-    out.extend_from_slice(d.as_bytes());
+    write_d(out);
     out.extend_from_slice(b"\" fill=\"");
     out.extend_from_slice(scheme.shadow.as_bytes());
     out.extend_from_slice(b"\" fill-opacity=\"0.12\"/>");
@@ -273,12 +286,43 @@ pub(crate) fn ring(out: &mut Vec<u8>, cx: i64, cy: i64, r: i64, fill: &str, stro
 
 /// An orthogonal wire through `points`, with each bend rounded by up to `radius`.
 pub(crate) fn wire(out: &mut Vec<u8>, points: &[(i64, i64)], radius: i64, stroke: &str) {
-    let points = simplify(points);
     if points.len() < 2 {
         return;
     }
+    if points.len() <= 16 {
+        let mut buf = [(0i64, 0i64); 16];
+        let mut n = 0usize;
+        for &point in points {
+            if n > 0 && buf[n - 1] == point {
+                continue;
+            }
+            if n >= 2 {
+                let a = buf[n - 2];
+                let b = buf[n - 1];
+                if (a.0 == b.0 && b.0 == point.0) || (a.1 == b.1 && b.1 == point.1) {
+                    n -= 1;
+                }
+            }
+            buf[n] = point;
+            n += 1;
+        }
+        if n < 2 {
+            return;
+        }
+        write_wire_simplified(out, &buf[..n], radius, stroke);
+    } else {
+        let kept = simplify(points);
+        if kept.len() < 2 {
+            return;
+        }
+        write_wire_simplified(out, &kept, radius, stroke);
+    }
+}
+
+fn write_wire_simplified(out: &mut Vec<u8>, points: &[(i64, i64)], radius: i64, stroke: &str) {
+    out.reserve(64 + points.len() * 24);
     out.extend_from_slice(b"<path d=\"");
-    out.extend_from_slice(rounded(&points, radius).as_bytes());
+    push_rounded(out, points, radius);
     out.extend_from_slice(b"\" fill=\"none\" stroke=\"");
     out.extend_from_slice(stroke.as_bytes());
     out.extend_from_slice(b"\" stroke-width=\"");
@@ -289,6 +333,12 @@ pub(crate) fn wire(out: &mut Vec<u8>, points: &[(i64, i64)], radius: i64, stroke
 /// Drop repeated points and the middle of straight runs.
 pub(crate) fn simplify(points: &[(i64, i64)]) -> Vec<(i64, i64)> {
     let mut kept: Vec<(i64, i64)> = Vec::with_capacity(points.len());
+    simplify_into(points, &mut kept);
+    kept
+}
+
+fn simplify_into(points: &[(i64, i64)], kept: &mut Vec<(i64, i64)>) {
+    kept.clear();
     for &point in points {
         if kept.last() == Some(&point) {
             continue;
@@ -302,13 +352,14 @@ pub(crate) fn simplify(points: &[(i64, i64)]) -> Vec<(i64, i64)> {
         }
         kept.push(point);
     }
-    kept
 }
 
-fn rounded(points: &[(i64, i64)], radius: i64) -> String {
-    use std::fmt::Write;
+fn push_rounded(out: &mut Vec<u8>, points: &[(i64, i64)], radius: i64) {
     let last = points.len() - 1;
-    let mut d = format!("M{} {}", points[0].0, points[0].1);
+    out.push(b'M');
+    push_i64(out, points[0].0);
+    out.push(b' ');
+    push_i64(out, points[0].1);
     for i in 1..last {
         let (px, py) = points[i - 1];
         let (cx, cy) = points[i];
@@ -322,24 +373,50 @@ fn rounded(points: &[(i64, i64)], radius: i64) -> String {
         let ay = cy - (cy - py).signum() * r;
         let bx = cx + (nx - cx).signum() * r;
         let by = cy + (ny - cy).signum() * r;
-        let _ = write!(d, "L{ax} {ay}");
+        out.push(b'L');
+        push_i64(out, ax);
+        out.push(b' ');
+        push_i64(out, ay);
         if r > 0 {
-            let _ = write!(d, "Q{cx} {cy} {bx} {by}");
+            out.push(b'Q');
+            push_i64(out, cx);
+            out.push(b' ');
+            push_i64(out, cy);
+            out.push(b' ');
+            push_i64(out, bx);
+            out.push(b' ');
+            push_i64(out, by);
         }
     }
-    let _ = write!(d, "L{} {}", points[last].0, points[last].1);
-    d
+    out.push(b'L');
+    push_i64(out, points[last].0);
+    out.push(b' ');
+    push_i64(out, points[last].1);
+}
+
+#[cfg(test)]
+fn rounded(points: &[(i64, i64)], radius: i64) -> String {
+    let mut out = Vec::new();
+    push_rounded(&mut out, points, radius);
+    String::from_utf8(out).unwrap()
 }
 
 /// Points where one net branches: three or more arms meet. A corner has two
 /// arms, and two different nets that cross are never passed in together.
 pub(crate) fn junctions(paths: &[Vec<(i64, i64)>]) -> Vec<(i64, i64)> {
+    junctions_iter(paths.iter().map(Vec::as_slice))
+}
+
+pub(crate) fn junctions_iter<'a>(
+    paths: impl IntoIterator<Item = &'a [(i64, i64)]>,
+) -> Vec<(i64, i64)> {
     // Maximal horizontal runs keyed by y, vertical runs keyed by x.
     let mut flat: Vec<(i64, i64, i64)> = Vec::new();
     let mut tall: Vec<(i64, i64, i64)> = Vec::new();
+    let mut scratch: Vec<(i64, i64)> = Vec::new();
     for path in paths {
-        let path = simplify(path);
-        for pair in path.windows(2) {
+        simplify_into(path, &mut scratch);
+        for pair in scratch.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if a.1 == b.1 {
                 flat.push((a.1, a.0.min(b.0), a.0.max(b.0)));
@@ -348,9 +425,12 @@ pub(crate) fn junctions(paths: &[Vec<(i64, i64)>]) -> Vec<(i64, i64)> {
             }
         }
     }
+    if flat.is_empty() && tall.is_empty() {
+        return Vec::new();
+    }
     let flat = merge(flat);
     let tall = merge(tall);
-    let mut candidates: Vec<(i64, i64)> = Vec::new();
+    let mut candidates: Vec<(i64, i64)> = Vec::with_capacity((flat.len() + tall.len()) * 2);
     for &(y, x0, x1) in &flat {
         candidates.push((x0, y));
         candidates.push((x1, y));
@@ -363,12 +443,14 @@ pub(crate) fn junctions(paths: &[Vec<(i64, i64)>]) -> Vec<(i64, i64)> {
     candidates.dedup();
     let arms = |(px, py): (i64, i64)| -> usize {
         let mut count = 0;
-        for &(y, x0, x1) in &flat {
+        let fi = flat.partition_point(|&(y, _, x1)| y < py || (y == py && x1 < px));
+        if let Some(&(y, x0, x1)) = flat.get(fi) {
             if y == py && x0 <= px && px <= x1 {
                 count += if px == x0 || px == x1 { 1 } else { 2 };
             }
         }
-        for &(x, y0, y1) in &tall {
+        let ti = tall.partition_point(|&(x, _, y1)| x < px || (x == px && y1 < py));
+        if let Some(&(x, y0, y1)) = tall.get(ti) {
             if x == px && y0 <= py && py <= y1 {
                 count += if py == y0 || py == y1 { 1 } else { 2 };
             }

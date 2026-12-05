@@ -2,10 +2,11 @@
 //! rounded wires that cross each clock edge through a register mark, and a
 //! usage column that counts busy units per cycle.
 
-use crate::draw::{self, measure, Text};
+use crate::draw::{self, Text};
 use crate::hls::{Kind, Schedule};
 use crate::hls_layout::{symbol, Scene, Unit, ARROW, BADGE, BOX_H, CELL_H, EXPR_X, SPACE};
 use crate::scheme::Scheme;
+use crate::w::{push_i64, push_u64};
 use crate::Error;
 
 const MARGIN: i64 = 8;
@@ -24,7 +25,13 @@ pub(crate) fn write(
         if cycles == 1 { "cycle" } else { "cycles" },
         if ops == 1 { "operator" } else { "operators" }
     );
-    draw::begin(
+    out.reserve(
+        1024 + scene.bands.len() * 640
+            + scene.units.len() * 900
+            + scene.wires.len() * 200
+            + scene.registers.len() * 180,
+    );
+    let id_offsets = draw::begin(
         out,
         "tgw hls",
         scene.width + MARGIN * 2,
@@ -36,7 +43,7 @@ pub(crate) fn write(
         scheme,
     );
     paint(scene, out, scheme);
-    draw::finish(out, indent);
+    draw::finish(out, id_offsets, indent);
     Ok(())
 }
 
@@ -82,8 +89,9 @@ fn paint(scene: &Scene, out: &mut Vec<u8>, scheme: &Scheme) {
         draw::rect(out, 0, bottom, width, 1, 0, scheme.rule);
     }
     let has_sub = scene.units.iter().any(|unit| unit.kind == Kind::Sub);
+    let mut num_buf = Vec::with_capacity(24);
     for band in &scene.bands {
-        cycle_badge(out, band.cycle, band.row, scheme);
+        cycle_badge(out, band.cycle, band.row, scheme, &mut num_buf);
         for (index, kind) in KINDS.into_iter().enumerate() {
             let count = band.counts[index];
             let x = scene.usage_x + index as i64 * (scene.cell_w + 4);
@@ -92,7 +100,10 @@ fn paint(scene: &Scene, out: &mut Vec<u8>, scheme: &Scheme) {
             } else {
                 symbol(kind)
             };
-            let label = format!("{glyph}{count}");
+            num_buf.clear();
+            num_buf.extend_from_slice(glyph.as_bytes());
+            push_u64(&mut num_buf, u64::from(count));
+            let label = std::str::from_utf8(&num_buf).unwrap();
             let center = x + scene.cell_w / 2;
             if count > 0 {
                 draw::framed(
@@ -105,9 +116,9 @@ fn paint(scene: &Scene, out: &mut Vec<u8>, scheme: &Scheme) {
                     ink(kind, scheme),
                     fill(kind, scheme),
                 );
-                small(out, center, band.row + 4, 650, ink(kind, scheme), &label);
+                small(out, center, band.row + 4, 650, ink(kind, scheme), label);
             } else {
-                small(out, center, band.row + 4, 500, scheme.quiet, &label);
+                small(out, center, band.row + 4, 500, scheme.quiet, label);
             }
         }
     }
@@ -138,7 +149,7 @@ fn paint(scene: &Scene, out: &mut Vec<u8>, scheme: &Scheme) {
         draw::circle(out, dot.x, dot.y, 3, ink(dot.kind, scheme));
     }
     for unit in &scene.units {
-        card(out, unit, scheme);
+        card(out, unit, scheme, &mut num_buf);
     }
     for wire in &scene.wires {
         draw::arrow_down(out, wire.tip.0, wire.tip.1, ink(wire.kind, scheme));
@@ -157,25 +168,34 @@ fn paint(scene: &Scene, out: &mut Vec<u8>, scheme: &Scheme) {
     }
 }
 
-fn cycle_badge(out: &mut Vec<u8>, cycle: u32, row: i64, scheme: &Scheme) {
+fn cycle_badge(out: &mut Vec<u8>, cycle: u32, row: i64, scheme: &Scheme, buf: &mut Vec<u8>) {
     draw::framed(out, 6, row - 11, 32, 22, 11, scheme.rule, scheme.paper);
-    small(out, 22, row + 4, 650, scheme.muted, &cycle.to_string());
+    buf.clear();
+    push_u64(buf, u64::from(cycle));
+    small(
+        out,
+        22,
+        row + 4,
+        650,
+        scheme.muted,
+        std::str::from_utf8(buf).unwrap(),
+    );
 }
 
-fn card(out: &mut Vec<u8>, unit: &Unit, scheme: &Scheme) {
+fn card(out: &mut Vec<u8>, unit: &Unit, scheme: &Scheme, buf: &mut Vec<u8>) {
     let (ink, fill) = (ink(unit.kind, scheme), fill(unit.kind, scheme));
     draw::shadow(out, unit.x, unit.y, unit.w, unit.h, 8, scheme);
     draw::framed(out, unit.x, unit.y, unit.w, unit.h, 8, ink, fill);
     for &stage in &unit.stages {
-        out.extend_from_slice(
-            format!(
-                "<path d=\"M{} {}.5H{}\" fill=\"none\" stroke=\"{ink}\" stroke-opacity=\"0.45\" stroke-dasharray=\"4 4\"/>",
-                unit.x + 10,
-                stage,
-                unit.x + unit.w - 10
-            )
-            .as_bytes(),
-        );
+        out.extend_from_slice(b"<path d=\"M");
+        push_i64(out, unit.x + 10);
+        out.push(b' ');
+        push_i64(out, stage);
+        out.extend_from_slice(b".5H");
+        push_i64(out, unit.x + unit.w - 10);
+        out.extend_from_slice(b"\" fill=\"none\" stroke=\"");
+        out.extend_from_slice(ink.as_bytes());
+        out.extend_from_slice(b"\" stroke-opacity=\"0.45\" stroke-dasharray=\"4 4\"/>");
     }
     let middle = unit.y + BOX_H / 2;
     draw::circle(out, unit.x + 8 + BADGE, middle, BADGE, ink);
@@ -204,7 +224,7 @@ fn card(out: &mut Vec<u8>, unit: &Unit, scheme: &Scheme) {
         },
         &unit.expr,
     );
-    x += measure(&unit.expr, 12.0, false) + SPACE;
+    x += unit.expr_w + SPACE;
     draw::text(
         out,
         Text {
@@ -231,6 +251,9 @@ fn card(out: &mut Vec<u8>, unit: &Unit, scheme: &Scheme) {
         &unit.result,
     );
     if unit.latency > 1 {
+        buf.clear();
+        push_u64(buf, u64::from(unit.latency));
+        buf.extend_from_slice(b" cycles");
         draw::text(
             out,
             Text {
@@ -241,7 +264,7 @@ fn card(out: &mut Vec<u8>, unit: &Unit, scheme: &Scheme) {
                 weight: Some(600),
                 fill: Some(ink),
             },
-            &format!("{} cycles", unit.latency),
+            std::str::from_utf8(buf).unwrap(),
         );
     }
 }

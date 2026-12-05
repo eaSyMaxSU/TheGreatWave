@@ -3,9 +3,10 @@
 //! with a dot wherever paths into one state merge.
 
 use crate::asm::Chart;
-use crate::asm_layout::{Digit, Kind, Node, Scene, Seg, HEADER};
+use crate::asm_layout::{Digit, Kind, Node, Scene, HEADER};
 use crate::draw::{self, Text};
 use crate::scheme::Scheme;
+use crate::w::push_i64;
 use crate::Error;
 
 const MARGIN: i64 = 8;
@@ -24,7 +25,8 @@ pub(crate) fn write(
         desc.push_str("; ");
         desc.push_str(&state.name);
     }
-    draw::begin(
+    out.reserve(1024 + scene.nodes.len() * 640 + scene.paths.len() * 140 + scene.digits.len() * 96);
+    let id_offsets = draw::begin(
         out,
         "tgw asm",
         scene.width + MARGIN * 2,
@@ -35,35 +37,22 @@ pub(crate) fn write(
         &desc,
         scheme,
     );
-    let paths = polylines(&scene.segs);
-    for (points, arrow) in &paths {
+    let mut trim_buf: Vec<(i64, i64)> = Vec::new();
+    for (points, arrow) in &scene.paths {
         if *arrow {
-            draw::wire(out, &trimmed(points), 6, scheme.wire);
+            trimmed_into(points, &mut trim_buf);
+            draw::wire(out, &trim_buf, 6, scheme.wire);
         } else {
             draw::wire(out, points, 6, scheme.wire);
         }
     }
-    let mut tips: Vec<(i64, i64)> = paths
-        .iter()
-        .filter(|(_, arrow)| *arrow)
-        .map(|(points, _)| *points.last().unwrap())
-        .collect();
-    tips.sort_unstable();
-    tips.dedup();
-    for tip in &tips {
-        let into: Vec<Vec<(i64, i64)>> = paths
-            .iter()
-            .filter(|(points, arrow)| *arrow && points.last() == Some(tip))
-            .map(|(points, _)| points.clone())
-            .collect();
-        for (x, y) in draw::junctions(&into) {
-            draw::circle(out, x, y, 3, scheme.wire);
-        }
+    for &(x, y) in &scene.dots {
+        draw::circle(out, x, y, 3, scheme.wire);
     }
     for node in &scene.nodes {
         shape(out, node, scheme);
     }
-    for (points, arrow) in &paths {
+    for (points, arrow) in &scene.paths {
         if *arrow {
             let n = points.len();
             draw::arrow(out, points[n - 2], points[n - 1], scheme.wire);
@@ -81,41 +70,30 @@ pub(crate) fn write(
     if let Some(footer) = &scene.footer {
         draw::heading(out, footer, scene.footer_at, 12, Some(scheme.muted));
     }
-    draw::finish(out, indent);
+    draw::finish(out, id_offsets, indent);
     Ok(())
 }
 
-/// Join touching segments into wires. A wire ends where an arrow lands.
-fn polylines(segs: &[Seg]) -> Vec<(Vec<(i64, i64)>, bool)> {
-    let mut paths: Vec<(Vec<(i64, i64)>, bool)> = Vec::new();
-    for seg in segs {
-        let (from, to) = ((seg.x0, seg.y0), (seg.x1, seg.y1));
-        match paths.last_mut() {
-            Some((points, false)) if points.last() == Some(&from) => {
-                points.push(to);
-                if seg.arrow {
-                    paths.last_mut().unwrap().1 = true;
-                }
-            }
-            _ => paths.push((vec![from, to], seg.arrow)),
-        }
-    }
-    paths
-}
-
 /// Stop an arrowed wire under its arrowhead.
-fn trimmed(points: &[(i64, i64)]) -> Vec<(i64, i64)> {
-    let mut points = points.to_vec();
-    let n = points.len();
+fn trimmed_into(points: &[(i64, i64)], buf: &mut Vec<(i64, i64)>) {
+    buf.clear();
+    buf.extend_from_slice(points);
+    let n = buf.len();
     if n >= 2 {
-        let (a, b) = (points[n - 2], points[n - 1]);
+        let (a, b) = (buf[n - 2], buf[n - 1]);
         let back = 6.min((a.0 - b.0).abs() + (a.1 - b.1).abs());
-        points[n - 1] = (
+        buf[n - 1] = (
             b.0 - (b.0 - a.0).signum() * back,
             b.1 - (b.1 - a.1).signum() * back,
         );
     }
-    points
+}
+
+#[cfg(test)]
+fn trimmed(points: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut buf = Vec::with_capacity(points.len());
+    trimmed_into(points, &mut buf);
+    buf
 }
 
 fn shape(out: &mut Vec<u8>, node: &Node, scheme: &Scheme) {
@@ -142,11 +120,13 @@ fn shape(out: &mut Vec<u8>, node: &Node, scheme: &Scheme) {
             let cy = y + h / 2;
             let shadow = [(cx, y + 2), (x + w, cy + 2), (cx, y + h + 2), (x, cy + 2)];
             out.extend_from_slice(b"<polygon points=\"");
-            for (index, (px, py)) in shadow.iter().enumerate() {
+            for (index, &(px, py)) in shadow.iter().enumerate() {
                 if index > 0 {
                     out.push(b' ');
                 }
-                out.extend_from_slice(format!("{px},{py}").as_bytes());
+                push_i64(out, px);
+                out.push(b',');
+                push_i64(out, py);
             }
             out.extend_from_slice(b"\" fill=\"");
             out.extend_from_slice(scheme.shadow.as_bytes());
@@ -293,6 +273,7 @@ wait:
 
     #[test]
     fn segments_join_into_wires_that_end_at_arrows() {
+        use crate::asm_layout::{build_polylines, Seg};
         let segs = [
             Seg {
                 x0: 0,
@@ -316,7 +297,7 @@ wait:
                 arrow: true,
             },
         ];
-        let paths = polylines(&segs);
+        let paths = build_polylines(&segs);
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0], (vec![(0, 0), (0, 10), (20, 10)], true));
         assert_eq!(trimmed(&paths[0].0), vec![(0, 0), (0, 10), (14, 10)]);

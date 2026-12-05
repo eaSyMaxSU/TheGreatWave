@@ -5,7 +5,7 @@
 //! in the file is a coordinate.
 
 use crate::format::quoted;
-use crate::native::{raw_lines, split_comment, tokens, Raw};
+use crate::native::{raw_lines, tokens, Raw};
 use crate::scan::Remark;
 use crate::Error;
 use std::borrow::Cow;
@@ -79,33 +79,14 @@ pub(crate) struct Notes {
     pub end: Vec<String>,
 }
 
-pub(crate) fn starts_with_hls(source: &str) -> bool {
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let mut offset = 0;
-    for raw in source.split_inclusive('\n') {
-        let at = offset;
-        offset += raw.len();
-        let Ok((code, _)) = split_comment(raw, at) else {
-            return false;
-        };
-        let line = code.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let rest = line.strip_prefix("@hls");
-        return rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
-    }
-    false
-}
-
 pub(crate) fn parse(source: &str) -> Result<Schedule, Error> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let lines = raw_lines(source)?;
-    let mut index = 0;
-    let Some(first) = lines.first() else {
+    let mut lines = lines.into_iter();
+    let Some(first) = lines.next() else {
         return Err(err(0, "@hls takes no arguments"));
     };
-    if first.indent != 0 || !is_hls(&first.text) {
+    if first.indent != 0 || !is_hls(first.text) {
         return Err(err(first.at, "an HLS schedule starts with @hls"));
     }
     if first.text != "@hls" {
@@ -116,8 +97,8 @@ pub(crate) fn parse(source: &str) -> Result<Schedule, Error> {
         footer: None,
         notes: Notes {
             hls: Remark {
-                leading: first.leading.clone(),
-                trailing: first.trailing.clone(),
+                leading: first.leading,
+                trailing: first.trailing,
             },
             ..Notes::default()
         },
@@ -125,12 +106,11 @@ pub(crate) fn parse(source: &str) -> Result<Schedule, Error> {
         ops: Vec::new(),
         cycle_count: 0,
     };
-    index += 1;
     let mut current: Option<u32> = None;
-    while index < lines.len() {
-        let line = &lines[index];
+    let mut started_in_cycle = 0usize;
+    for line in lines {
         if line.text.is_empty() {
-            schedule.notes.end = line.leading.clone();
+            schedule.notes.end = line.leading;
             break;
         }
         if line.indent == 0 {
@@ -138,11 +118,10 @@ pub(crate) fn parse(source: &str) -> Result<Schedule, Error> {
                 if !schedule.ops.is_empty() || !schedule.cycles.is_empty() {
                     return Err(err(line.at, "directives belong before the cycles"));
                 }
-                apply_directive(&mut schedule, directive, line)?;
-                index += 1;
+                apply_directive(&mut schedule, directive, &line)?;
                 continue;
             }
-            let cycle = parse_cycle(&line.text, line.at)?;
+            let cycle = parse_cycle(line.text, line.at)?;
             if let Some(prev) = schedule.cycles.last() {
                 if cycle <= prev.index {
                     return Err(err(line.at, "cycle numbers must increase"));
@@ -153,14 +132,14 @@ pub(crate) fn parse(source: &str) -> Result<Schedule, Error> {
             }
             schedule.cycles.push(Cycle {
                 index: cycle,
-                leading: line.leading.clone(),
-                trailing: line.trailing.clone(),
+                leading: line.leading,
+                trailing: line.trailing,
             });
             current = Some(cycle);
-            index += 1;
+            started_in_cycle = 0;
             continue;
         }
-        if looks_like_cycle(&line.text) {
+        if looks_like_cycle(line.text) {
             return Err(err(line.at, "a cycle header starts at column 0"));
         }
         let Some(cycle) = current else {
@@ -169,19 +148,18 @@ pub(crate) fn parse(source: &str) -> Result<Schedule, Error> {
         if schedule.ops.len() == MAX_OPS {
             return Err(err(line.at, "schedule exceeds 256 operators"));
         }
-        let started = schedule.ops.iter().filter(|op| op.cycle == cycle).count();
-        if started == MAX_STARTS {
+        if started_in_cycle == MAX_STARTS {
             return Err(err(line.at, "cycle exceeds 32 operators"));
         }
-        let mut op = parse_op(&line.text, line.at, &schedule.ops)?;
+        let mut op = parse_op(line.text, line.at, &schedule.ops)?;
         op.cycle = cycle;
-        op.leading = line.leading.clone();
-        op.trailing = line.trailing.clone();
+        op.leading = line.leading;
+        op.trailing = line.trailing;
         if op.latency > MAX_CYCLES - op.cycle {
             return Err(err(op.at, "schedule exceeds 64 cycles"));
         }
         schedule.ops.push(op);
-        index += 1;
+        started_in_cycle += 1;
     }
     resolve(&schedule)?;
     schedule.cycle_count = schedule
@@ -211,7 +189,7 @@ fn is_hls(text: &str) -> bool {
     rest.is_empty() || rest.starts_with(char::is_whitespace)
 }
 
-fn apply_directive(schedule: &mut Schedule, directive: &str, line: &Raw) -> Result<(), Error> {
+fn apply_directive(schedule: &mut Schedule, directive: &str, line: &Raw<'_>) -> Result<(), Error> {
     let (key, value) = directive
         .split_once(char::is_whitespace)
         .unwrap_or((directive, ""));
@@ -387,12 +365,11 @@ fn parse_latency(token: &str, at: usize) -> Result<u32, Error> {
 }
 
 fn resolve(schedule: &Schedule) -> Result<(), Error> {
-    let mut ready: HashMap<&str, u32> = HashMap::new();
+    let mut ready: HashMap<&str, u32> = HashMap::with_capacity(schedule.ops.len());
     for (index, op) in schedule.ops.iter().enumerate() {
         if ready.contains_key(op.result.as_str()) {
             return Err(err(op.at, &format!("duplicate result \"{}\"", op.result)));
         }
-        let known = name_list(&schedule.ops[..index]);
         for operand in [&op.left, &op.right] {
             let Some(name) = operand_name(operand) else {
                 continue;
@@ -403,6 +380,7 @@ fn resolve(schedule: &Schedule) -> Result<(), Error> {
                 None => name == op.result,
             };
             if not_ready {
+                let known = name_list(&schedule.ops[..index]);
                 let cycle = ready_at.unwrap_or(op.cycle + op.latency);
                 return Err(err(
                     op.at,

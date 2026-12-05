@@ -6,7 +6,7 @@
 //! coordinate.
 
 use crate::format::quoted;
-use crate::native::{raw_lines, split_comment, text, tokens, Raw};
+use crate::native::{raw_lines, text, tokens, Raw};
 use crate::scan::Remark;
 use crate::Error;
 use std::collections::HashMap;
@@ -86,33 +86,11 @@ pub(crate) enum Next {
     Decision(Box<Decision>),
 }
 
-pub(crate) fn starts_with_asm(source: &str) -> bool {
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    match first_code_line(source) {
-        Some(line) => is_asm_directive(line),
-        None => false,
-    }
-}
-
 fn is_asm_directive(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("@asm") else {
         return false;
     };
     rest.is_empty() || rest.starts_with(char::is_whitespace)
-}
-
-fn first_code_line(source: &str) -> Option<&str> {
-    let mut offset = 0;
-    for raw in source.split_inclusive('\n') {
-        let at = offset;
-        offset += raw.len();
-        let (code, _) = split_comment(raw, at).ok()?;
-        let line = code.trim();
-        if !line.is_empty() {
-            return Some(line);
-        }
-    }
-    None
 }
 
 pub(crate) fn parse(source: &str) -> Result<Chart, Error> {
@@ -122,7 +100,7 @@ pub(crate) fn parse(source: &str) -> Result<Chart, Error> {
     let Some(first) = lines.first() else {
         return Err(err(0, "@asm takes no arguments"));
     };
-    if !is_asm_directive(&first.text) || first.indent != 0 {
+    if !is_asm_directive(first.text) || first.indent != 0 {
         return Err(err(first.at, "an ASM chart starts with @asm"));
     }
     if first.text != "@asm" {
@@ -207,7 +185,7 @@ pub(crate) fn parse(source: &str) -> Result<Chart, Error> {
         if chart.states.len() == MAX_STATES {
             return Err(err(line.at, "ASM chart exceeds 256 states"));
         }
-        let name = state_name(&line.text, line.at)?;
+        let name = state_name(line.text, line.at)?;
         let at = line.at;
         let leading = line.leading.clone();
         let trailing = line.trailing.clone();
@@ -233,7 +211,11 @@ pub(crate) fn parse(source: &str) -> Result<Chart, Error> {
     Ok(chart)
 }
 
-fn parse_body(lines: &[Raw], index: &mut usize, parent: usize) -> Result<(Vec<Line>, Exit), Error> {
+fn parse_body(
+    lines: &[Raw<'_>],
+    index: &mut usize,
+    parent: usize,
+) -> Result<(Vec<Line>, Exit), Error> {
     let mut outputs = Vec::new();
     let mut exit = None;
     while *index < lines.len() {
@@ -247,14 +229,14 @@ fn parse_body(lines: &[Raw], index: &mut usize, parent: usize) -> Result<(Vec<Li
         if line.text.starts_with('@') {
             return Err(err(line.at, "directives belong before the states"));
         }
-        if starts_decision(&line.text) {
+        if starts_decision(line.text) {
             if exit.is_some() {
                 return Err(err(line.at, "a state has one exit"));
             }
             exit = Some(Exit::Decision(Box::new(parse_decision(lines, index, 1)?)));
             continue;
         }
-        if starts_link(&line.text) {
+        if starts_link(line.text) {
             if exit.is_some() {
                 return Err(err(line.at, "a state has one exit"));
             }
@@ -277,9 +259,9 @@ fn parse_body(lines: &[Raw], index: &mut usize, parent: usize) -> Result<(Vec<Li
             return Err(err(line.at, "Moore outputs come before the exit"));
         }
         let body = if line.text.starts_with(['\'', '"']) {
-            text(&line.text, line.at)?
+            text(line.text, line.at)?
         } else {
-            line.text.clone()
+            line.text.to_string()
         };
         outputs.push(Line {
             text: body,
@@ -291,7 +273,7 @@ fn parse_body(lines: &[Raw], index: &mut usize, parent: usize) -> Result<(Vec<Li
     Ok((outputs, exit.unwrap_or(Exit::None)))
 }
 
-fn parse_decision(lines: &[Raw], index: &mut usize, depth: u32) -> Result<Decision, Error> {
+fn parse_decision(lines: &[Raw<'_>], index: &mut usize, depth: u32) -> Result<Decision, Error> {
     if depth > MAX_DEPTH {
         return Err(err(
             lines.get(*index).map_or(0, |line| line.at),
@@ -299,7 +281,7 @@ fn parse_decision(lines: &[Raw], index: &mut usize, depth: u32) -> Result<Decisi
         ));
     }
     let line = &lines[*index];
-    let condition = decision_condition(&line.text, line.at)?;
+    let condition = decision_condition(line.text, line.at)?;
     let header_indent = line.indent;
     let at = line.at;
     let leading = line.leading.clone();
@@ -312,7 +294,9 @@ fn parse_decision(lines: &[Raw], index: &mut usize, depth: u32) -> Result<Decisi
         return Err(err(at, "decision needs exits 0 and 1"));
     }
     let exit_indent = lines[*index].indent;
-    let mut branches = Vec::new();
+    let mut zero = None;
+    let mut one = None;
+    let mut count = 0u8;
     while *index < lines.len()
         && !lines[*index].text.is_empty()
         && lines[*index].indent >= exit_indent
@@ -320,25 +304,20 @@ fn parse_decision(lines: &[Raw], index: &mut usize, depth: u32) -> Result<Decisi
         if lines[*index].indent != exit_indent {
             return Err(err(lines[*index].at, "decision exits must share an indent"));
         }
-        if branches.len() == 2 {
+        if count == 2 {
             return Err(err(lines[*index].at, "decision has an extra exit"));
         }
-        branches.push(parse_branch(lines, index, exit_indent, depth)?);
-    }
-    if branches.len() != 2 {
-        return Err(err(at, "decision needs exits 0 and 1"));
-    }
-    let mut zero = None;
-    let mut one = None;
-    for (digit, branch) in branches {
+        let (digit, branch) = parse_branch(lines, index, exit_indent, depth)?;
         let slot = if digit == b'0' { &mut zero } else { &mut one };
         if slot.is_some() {
             return Err(err(at, "decision needs exits 0 and 1"));
         }
         *slot = Some(branch);
+        count += 1;
     }
-    let zero = zero.ok_or_else(|| err(at, "decision needs exits 0 and 1"))?;
-    let one = one.ok_or_else(|| err(at, "decision needs exits 0 and 1"))?;
+    let (Some(zero), Some(one)) = (zero, one) else {
+        return Err(err(at, "decision needs exits 0 and 1"));
+    };
     Ok(Decision {
         condition,
         leading,
@@ -349,22 +328,23 @@ fn parse_decision(lines: &[Raw], index: &mut usize, depth: u32) -> Result<Decisi
 }
 
 fn parse_branch(
-    lines: &[Raw],
+    lines: &[Raw<'_>],
     index: &mut usize,
     _indent: usize,
     depth: u32,
 ) -> Result<(u8, Branch), Error> {
     let line = &lines[*index];
-    let (digit, cond, kind) = split_exit(&line.text, line.at)?;
+    let (digit, cond, kind) = split_exit(line.text, line.at)?;
     let leading = line.leading.clone();
     let trailing = line.trailing.clone();
     let at = line.at;
+    let line_indent = line.indent;
     *index += 1;
     let next = match kind {
         ExitKind::Target(target) => {
             if *index < lines.len()
                 && !lines[*index].text.is_empty()
-                && lines[*index].indent > line.indent
+                && lines[*index].indent > line_indent
             {
                 return Err(err(
                     lines[*index].at,
@@ -382,24 +362,13 @@ fn parse_branch(
             if depth + 1 > MAX_DEPTH {
                 return Err(err(at, "decision nesting exceeds 32 levels"));
             }
-            // The nested header was on this exit line. Synthesize the scan
-            // position so the exits that follow are parsed as its children.
             if *index >= lines.len()
                 || lines[*index].text.is_empty()
-                || lines[*index].indent <= line.indent
+                || lines[*index].indent <= line_indent
             {
                 return Err(err(at, "decision needs exits 0 and 1"));
             }
-            let saved = Raw {
-                indent: line.indent,
-                text: format!("? {condition}"),
-                at,
-                leading: Vec::new(),
-                trailing: None,
-            };
-            // Parse using the following lines, with a virtual header already
-            // consumed. Inline the exit loop at depth + 1.
-            let decision = parse_nested_exits(lines, index, &saved, condition, depth + 1)?;
+            let decision = parse_nested_exits(lines, index, line_indent, at, condition, depth + 1)?;
             Next::Decision(Box::new(decision))
         }
     };
@@ -415,47 +384,47 @@ fn parse_branch(
 }
 
 fn parse_nested_exits(
-    lines: &[Raw],
+    lines: &[Raw<'_>],
     index: &mut usize,
-    header: &Raw,
+    header_indent: usize,
+    header_at: usize,
     condition: String,
     depth: u32,
 ) -> Result<Decision, Error> {
     if depth > MAX_DEPTH {
-        return Err(err(header.at, "decision nesting exceeds 32 levels"));
+        return Err(err(header_at, "decision nesting exceeds 32 levels"));
     }
     let exit_indent = lines[*index].indent;
-    let mut branches = Vec::new();
+    let mut zero = None;
+    let mut one = None;
+    let mut count = 0u8;
     while *index < lines.len()
         && !lines[*index].text.is_empty()
-        && lines[*index].indent > header.indent
+        && lines[*index].indent > header_indent
     {
         if lines[*index].indent != exit_indent {
             return Err(err(lines[*index].at, "decision exits must share an indent"));
         }
-        if branches.len() == 2 {
+        if count == 2 {
             return Err(err(lines[*index].at, "decision has an extra exit"));
         }
-        branches.push(parse_branch(lines, index, exit_indent, depth)?);
-    }
-    if branches.len() != 2 {
-        return Err(err(header.at, "decision needs exits 0 and 1"));
-    }
-    let mut zero = None;
-    let mut one = None;
-    for (digit, branch) in branches {
+        let (digit, branch) = parse_branch(lines, index, exit_indent, depth)?;
         let slot = if digit == b'0' { &mut zero } else { &mut one };
         if slot.is_some() {
-            return Err(err(header.at, "decision needs exits 0 and 1"));
+            return Err(err(header_at, "decision needs exits 0 and 1"));
         }
         *slot = Some(branch);
+        count += 1;
     }
+    let (Some(zero), Some(one)) = (zero, one) else {
+        return Err(err(header_at, "decision needs exits 0 and 1"));
+    };
     Ok(Decision {
         condition,
         leading: Vec::new(),
         trailing: None,
-        zero: zero.ok_or_else(|| err(header.at, "decision needs exits 0 and 1"))?,
-        one: one.ok_or_else(|| err(header.at, "decision needs exits 0 and 1"))?,
+        zero,
+        one,
     })
 }
 
@@ -506,7 +475,7 @@ fn split_exit(text: &str, at: usize) -> Result<(u8, Option<String>, ExitKind), E
     Ok((digit, cond, ExitKind::Target(target)))
 }
 
-fn parse_unconditional(line: &Raw) -> Result<Link, Error> {
+fn parse_unconditional(line: &Raw<'_>) -> Result<Link, Error> {
     let rest = line.text[1..].trim();
     if rest.is_empty() {
         return Err(err(line.at, "a link needs a state name"));
@@ -663,46 +632,46 @@ fn resolve_links(chart: &Chart) -> Result<(), Error> {
             ));
         }
     }
-    let list = chart
-        .states
-        .iter()
-        .map(|state| state.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
     for state in &chart.states {
-        check_exit(&state.exit, &names, &list)?;
+        check_exit(&state.exit, &names, chart)?;
     }
     Ok(())
 }
 
-fn check_exit(exit: &Exit, names: &HashMap<&str, usize>, list: &str) -> Result<(), Error> {
+fn check_exit(exit: &Exit, names: &HashMap<&str, usize>, chart: &Chart) -> Result<(), Error> {
     match exit {
         Exit::None => Ok(()),
-        Exit::Link(link) => check_link(link, names, list),
+        Exit::Link(link) => check_link(link, names, chart),
         Exit::Decision(decision) => {
-            check_branch(&decision.zero, names, list)?;
-            check_branch(&decision.one, names, list)
+            check_branch(&decision.zero, names, chart)?;
+            check_branch(&decision.one, names, chart)
         }
     }
 }
 
-fn check_branch(branch: &Branch, names: &HashMap<&str, usize>, list: &str) -> Result<(), Error> {
+fn check_branch(branch: &Branch, names: &HashMap<&str, usize>, chart: &Chart) -> Result<(), Error> {
     match &branch.next {
-        Next::Link(link) => check_link(link, names, list),
+        Next::Link(link) => check_link(link, names, chart),
         Next::Decision(decision) => {
-            check_branch(&decision.zero, names, list)?;
-            check_branch(&decision.one, names, list)
+            check_branch(&decision.zero, names, chart)?;
+            check_branch(&decision.one, names, chart)
         }
     }
 }
 
-fn check_link(link: &Link, names: &HashMap<&str, usize>, list: &str) -> Result<(), Error> {
+fn check_link(link: &Link, names: &HashMap<&str, usize>, chart: &Chart) -> Result<(), Error> {
     if names.contains_key(link.target.as_str()) {
         return Ok(());
     }
-    let known = if list.is_empty() {
+    let known = if chart.states.is_empty() {
         "there are no states".to_string()
     } else {
+        let list = chart
+            .states
+            .iter()
+            .map(|state| state.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         format!("states are {list}")
     };
     Err(err(

@@ -8,7 +8,7 @@
 
 use crate::draw::{measure, snap};
 use crate::hls::{operand_name, Kind, Op, Operand, Schedule};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Left column with the cycle numbers.
 const GUTTER: i64 = 48;
@@ -66,6 +66,7 @@ pub(crate) struct Unit {
     pub h: i64,
     pub kind: Kind,
     pub expr: String,
+    pub expr_w: i64,
     pub result: String,
     pub latency: u32,
     /// Clock edges inside a multi-cycle card.
@@ -137,7 +138,14 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
     let cycles = schedule.cycle_count as usize;
     let ops = &schedule.ops;
 
-    let (mut columns, col_of) = columns(schedule);
+    let mut exprs: Vec<(String, i64)> = Vec::with_capacity(ops.len());
+    for op in ops {
+        let expr = expression(op);
+        let expr_w = measure(&expr, LABEL, false);
+        exprs.push((expr, expr_w));
+    }
+
+    let (mut columns, col_of) = columns(schedule, &exprs);
     let mut links = links(schedule);
     let mut used = vec![false; ops.len()];
     for link in &links {
@@ -146,7 +154,7 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
 
     // Lanes: a value that skips a cycle drops through the gap beside its reader.
     let gaps = columns.len() + 1;
-    let mut gap_lanes: Vec<Vec<(usize, u32, u32)>> = vec![Vec::new(); gaps];
+    let mut gap_lanes: Vec<Vec<Vec<(u32, u32)>>> = vec![Vec::new(); gaps];
     let mut order: Vec<usize> = (0..links.len()).filter(|&i| links[i].long).collect();
     order.sort_by_key(|&i| (links[i].end, ops[links[i].to].cycle));
     for index in order {
@@ -162,7 +170,7 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
         links[index].gap = gap;
         links[index].lane = lane;
     }
-    let lane_count: Vec<i64> = gap_lanes.iter().map(|lanes| lane_total(lanes)).collect();
+    let lane_count: Vec<i64> = gap_lanes.iter().map(|lanes| lanes.len() as i64).collect();
 
     // Tracks: one per producer in each routing zone it crosses.
     let mut zone_nets: Vec<Vec<usize>> = vec![Vec::new(); cycles];
@@ -179,10 +187,21 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
         }
     }
 
+    // Precompute operator counts per cycle in one linear pass.
+    let mut cycle_counts = vec![[0u32; 3]; cycles];
+    for op in ops {
+        let ki = kind_index(op.kind);
+        let start = op.cycle as usize;
+        let end = (op.cycle + op.latency).min(schedule.cycle_count) as usize;
+        for counts in &mut cycle_counts[start..end] {
+            counts[ki] += 1;
+        }
+    }
+
     // Bands.
     let mut bands = Vec::with_capacity(cycles);
     let mut y = head;
-    let mut track_y: Vec<HashMap<usize, i64>> = vec![HashMap::new(); cycles];
+    let mut track_y: Vec<Vec<(usize, i64)>> = vec![Vec::new(); cycles];
     for cycle in 0..cycles {
         let tracks = zone_nets[cycle].len() as i64;
         let tag = if zone_tag[cycle] { TAG_ZONE } else { 0 };
@@ -196,14 +215,15 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
         let start = y + PAD_TOP + BOX_H + tag;
         let room = y + h - start;
         let first = start + (room - (tracks - 1).max(0) * TRACK) / 2;
+        track_y[cycle].reserve(zone_nets[cycle].len());
         for (k, &net) in zone_nets[cycle].iter().enumerate() {
-            track_y[cycle].insert(net, first + k as i64 * TRACK);
+            track_y[cycle].push((net, first + k as i64 * TRACK));
         }
         bands.push(Band {
             y,
             h,
             cycle: cycle as u32,
-            counts: cover(schedule, cycle as u32),
+            counts: cycle_counts[cycle],
             row: y + PAD_TOP + BOX_H / 2,
         });
         y += h;
@@ -236,14 +256,20 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
         gap_x[gap] + (gap_w[gap] - (lanes - 1) * TRACK) / 2 + lane as i64 * TRACK
     };
 
-    // Usage cells.
-    let cell_w = bands
+    // Usage cells: all decimal digits share the same advance, so max count sets cell_w.
+    let max_count = bands
         .iter()
-        .flat_map(|band| band.counts.iter().map(|&n| n.to_string()))
-        .map(|count| measure(&count, CELL, true) + measure("\u{f7}", CELL, true) + 14)
-        .max()
-        .unwrap_or(30)
-        .max(30);
+        .flat_map(|band| band.counts.iter().copied())
+        .max();
+    let cell_w = match max_count {
+        Some(n) => {
+            let mut tmp = Vec::with_capacity(12);
+            crate::w::push_u64(&mut tmp, u64::from(n));
+            let s = std::str::from_utf8(&tmp).unwrap();
+            (measure(s, CELL, true) + measure("\u{f7}", CELL, true) + 14).max(30)
+        }
+        None => 30,
+    };
     let usage_x = x + USAGE_GAP;
     let mut width = usage_x + 3 * cell_w + 2 * CELL_GAP + 8;
     if cycles == 0 {
@@ -260,8 +286,9 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
     // Cards.
     let units: Vec<Unit> = ops
         .iter()
+        .zip(exprs)
         .enumerate()
-        .map(|(index, op)| {
+        .map(|(index, (op, (expr, expr_w)))| {
             let column = &columns[col_of[index]];
             let first = &bands[op.cycle as usize];
             let last = &bands[(op.cycle + op.latency - 1) as usize];
@@ -272,7 +299,8 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
                 w: column.w,
                 h: last.y + PAD_TOP + BOX_H - top,
                 kind: op.kind,
-                expr: expression(op),
+                expr,
+                expr_w,
                 result: op.result.clone(),
                 latency: op.latency,
                 stages: (op.cycle + 1..op.cycle + op.latency)
@@ -284,7 +312,14 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
 
     // Wires.
     let mut wires = Vec::with_capacity(links.len());
-    let mut nets: HashMap<usize, Vec<Vec<(i64, i64)>>> = HashMap::new();
+    let mut net_wires: Vec<Vec<usize>> = vec![Vec::new(); ops.len()];
+    let find_track = |cycle: usize, net: usize| -> i64 {
+        track_y[cycle]
+            .iter()
+            .find(|&&(n, _)| n == net)
+            .expect("net track exists")
+            .1
+    };
     for link in &links {
         let from = &units[link.from];
         let to = &units[link.to];
@@ -294,11 +329,13 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
         } else {
             to.x + to.w / 3
         };
-        let out_track = track_y[link.end as usize][&link.from];
-        let mut points = vec![exit, (exit.0, out_track)];
+        let out_track = find_track(link.end as usize, link.from);
+        let mut points = Vec::with_capacity(if link.long { 6 } else { 4 });
+        points.push(exit);
+        points.push((exit.0, out_track));
         if link.long {
             let lane = lane_x(link.gap, link.lane);
-            let in_track = track_y[ops[link.to].cycle as usize - 1][&link.from];
+            let in_track = find_track(ops[link.to].cycle as usize - 1, link.from);
             points.push((lane, out_track));
             points.push((lane, in_track));
             points.push((port_x, in_track));
@@ -306,7 +343,8 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
             points.push((port_x, out_track));
         }
         points.push((port_x, to.y - 6));
-        nets.entry(link.from).or_default().push(points.clone());
+        let wire_idx = wires.len();
+        net_wires[link.from].push(wire_idx);
         wires.push(Wire {
             points,
             kind: from.kind,
@@ -317,28 +355,31 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
     // Branch dots, and a register wherever a value crosses a clock edge.
     let mut dots = Vec::new();
     let mut registers: Vec<Mark> = Vec::new();
-    let mut producers: Vec<usize> = nets.keys().copied().collect();
-    producers.sort_unstable();
-    for net in producers {
-        let paths = &nets[&net];
+    let mut seen_regs: HashSet<(i64, i64)> = HashSet::new();
+    let inner_bands = if bands.len() > 1 { &bands[1..] } else { &[] };
+    for (net, wire_indices) in net_wires.iter().enumerate() {
+        if wire_indices.is_empty() {
+            continue;
+        }
         let kind = units[net].kind;
-        for (x, y) in crate::draw::junctions(paths) {
+        for (x, y) in
+            crate::draw::junctions_iter(wire_indices.iter().map(|&wi| wires[wi].points.as_slice()))
+        {
             dots.push(Mark { x, y, kind });
         }
-        for path in paths {
-            for pair in path.windows(2) {
+        for &wi in wire_indices {
+            for pair in wires[wi].points.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
                 if a.0 != b.0 {
                     continue;
                 }
                 let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
-                for band in bands.iter().skip(1) {
-                    if y0 < band.y
-                        && band.y < y1
-                        && !registers
-                            .iter()
-                            .any(|mark| mark.x == a.0 && mark.y == band.y)
-                    {
+                let start_idx = inner_bands.partition_point(|band| band.y <= y0);
+                for band in &inner_bands[start_idx..] {
+                    if band.y >= y1 {
+                        break;
+                    }
+                    if seen_regs.insert((a.0, band.y)) {
                         registers.push(Mark {
                             x: a.0,
                             y: band.y,
@@ -384,24 +425,15 @@ pub(crate) fn layout(schedule: &Schedule) -> Scene {
 }
 
 /// Lowest lane in a gap whose busy cycles miss `span`.
-fn first_free(lanes: &mut Vec<(usize, u32, u32)>, span: (u32, u32)) -> usize {
-    let mut lane = 0;
-    while lanes
-        .iter()
-        .any(|&(owner, a, b)| owner == lane && a <= span.1 && span.0 <= b)
-    {
-        lane += 1;
+fn first_free(lanes: &mut Vec<Vec<(u32, u32)>>, span: (u32, u32)) -> usize {
+    for (lane, spans) in lanes.iter_mut().enumerate() {
+        if !spans.iter().any(|&(a, b)| a <= span.1 && span.0 <= b) {
+            spans.push(span);
+            return lane;
+        }
     }
-    lanes.push((lane, span.0, span.1));
-    lane
-}
-
-fn lane_total(lanes: &[(usize, u32, u32)]) -> i64 {
-    lanes
-        .iter()
-        .map(|&(lane, _, _)| lane as i64 + 1)
-        .max()
-        .unwrap_or(0)
+    lanes.push(vec![span]);
+    lanes.len() - 1
 }
 
 fn push_once(list: &mut Vec<usize>, value: usize) {
@@ -437,17 +469,7 @@ fn links(schedule: &Schedule) -> Vec<Link> {
     links
 }
 
-pub(crate) fn cover(schedule: &Schedule, cycle: u32) -> [u32; 3] {
-    let mut counts = [0; 3];
-    for op in &schedule.ops {
-        if op.cycle <= cycle && cycle < op.cycle + op.latency {
-            counts[kind_index(op.kind)] += 1;
-        }
-    }
-    counts
-}
-
-pub(crate) fn kind_index(kind: Kind) -> usize {
+fn kind_index(kind: Kind) -> usize {
     match kind {
         Kind::Add | Kind::Sub => 0,
         Kind::Mul => 1,
@@ -455,11 +477,11 @@ pub(crate) fn kind_index(kind: Kind) -> usize {
     }
 }
 
-fn columns(schedule: &Schedule) -> (Vec<Column>, Vec<usize>) {
+fn columns(schedule: &Schedule, exprs: &[(String, i64)]) -> (Vec<Column>, Vec<usize>) {
     let mut columns: Vec<Column> = Vec::new();
     let mut col_of = Vec::with_capacity(schedule.ops.len());
-    for op in &schedule.ops {
-        let width = card_width(&expression(op), &op.result, op.latency);
+    for (op, &(_, expr_w)) in schedule.ops.iter().zip(exprs) {
+        let width = card_width_measured(expr_w, &op.result, op.latency);
         let slot = columns.iter().position(|column| column.free <= op.cycle);
         let col = if let Some(slot) = slot {
             let column = &mut columns[slot];
@@ -480,21 +502,33 @@ fn columns(schedule: &Schedule) -> (Vec<Column>, Vec<usize>) {
 }
 
 fn expression(op: &Op) -> String {
-    format!("{} {} {}", show(&op.left), symbol(op.kind), show(&op.right))
+    let mut out = String::with_capacity(16);
+    push_operand(&mut out, &op.left);
+    out.push(' ');
+    out.push_str(symbol(op.kind));
+    out.push(' ');
+    push_operand(&mut out, &op.right);
+    out
 }
 
-fn show(operand: &Operand) -> String {
+fn push_operand(out: &mut String, operand: &Operand) {
     match operand {
-        Operand::Const(value) => value.to_string(),
-        Operand::Name(name) => name.clone(),
+        Operand::Const(value) => {
+            let mut tmp = Vec::with_capacity(20);
+            crate::w::push_i64(&mut tmp, *value);
+            out.push_str(std::str::from_utf8(&tmp).unwrap());
+        }
+        Operand::Name(name) => out.push_str(name),
     }
 }
 
-pub(crate) fn card_width(expr: &str, result: &str, latency: u32) -> i64 {
-    let body =
-        EXPR_X + measure(expr, LABEL, false) + SPACE + ARROW + measure(result, LABEL, true) + 14;
+fn card_width_measured(expr_w: i64, result: &str, latency: u32) -> i64 {
+    let body = EXPR_X + expr_w + SPACE + ARROW + measure(result, LABEL, true) + 14;
     let busy = if latency > 1 {
-        measure(&format!("{latency} cycles"), 10.0, false) + 24
+        let mut tmp = Vec::with_capacity(20);
+        crate::w::push_u64(&mut tmp, u64::from(latency));
+        tmp.extend_from_slice(b" cycles");
+        measure(std::str::from_utf8(&tmp).unwrap(), 10.0, false) + 24
     } else {
         0
     };

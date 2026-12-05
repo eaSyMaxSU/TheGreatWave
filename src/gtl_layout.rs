@@ -8,8 +8,8 @@
 //! track in a gap belongs to one net, so wires cross but never share a run.
 
 use crate::draw::{measure, snap};
-use crate::gtl::{operand_name, Gate, Kind, Netlist, Operand};
-use std::collections::HashMap;
+use crate::gtl::{operand_name, Kind, Netlist, Operand};
+use std::collections::{HashMap, HashSet};
 
 const LABEL: f64 = 11.0;
 const NET: f64 = 10.0;
@@ -178,10 +178,10 @@ pub(crate) fn layout(net: &Netlist) -> Scene {
     for &(from, to, port) in &raw_links {
         feeds[to].push((from, port));
     }
+    let mut wanted = vec![None; drafts.len()];
     for (col, members) in cols.iter_mut().enumerate().skip(1) {
         let mut keyed: Vec<(i64, usize)> = Vec::with_capacity(members.len());
         let mut previous = i64::MIN / 4;
-        let mut wanted = vec![None; drafts.len()];
         for &index in members.iter() {
             let feed = &feeds[index];
             // Line up with one driver exactly, preferring the previous column,
@@ -217,6 +217,9 @@ pub(crate) fn layout(net: &Netlist) -> Scene {
     // its own output row when that is free, else the nearest free row.
     let mut corridor = vec![0i64; raw_links.len()];
     let mut taken: Vec<(i64, usize, usize, usize)> = Vec::new();
+    let mut taken_overlap: Vec<(i64, usize)> = Vec::new();
+    let mut blocked_raw: Vec<(i64, i64)> = Vec::new();
+    let mut blocked_merged: Vec<(i64, i64)> = Vec::new();
     for (index, &(from, to, port)) in raw_links.iter().enumerate() {
         let (from_col, to_col) = (column(from), column(to));
         if to_col == from_col + 1 {
@@ -224,40 +227,136 @@ pub(crate) fn layout(net: &Netlist) -> Scene {
         }
         let exit_y = top[from] + drafts[from].out_off;
         let enter_y = top[to] + drafts[to].in_off[port];
-        let mut blocked: Vec<(i64, i64)> = Vec::new();
-        for &g in cols[from_col + 1..to_col].iter().flatten() {
-            blocked.push((top[g] - 12, top[g] + drafts[g].stack + 12));
-        }
-        let mut candidates = vec![exit_y, enter_y];
-        for &(lo, hi) in &blocked {
-            for k in 0..8 {
-                candidates.push(lo - 1 - k * TRACK);
-                candidates.push(hi + 1 + k * TRACK);
+        taken_overlap.clear();
+        for &(other, a, b, net) in &taken {
+            if b >= from_col && a < to_col {
+                taken_overlap.push((other, net));
             }
         }
-        let floor = blocked.iter().map(|&(_, hi)| hi).max().unwrap_or(exit_y) + 1;
-        candidates.extend((0..64).map(|k| floor + k * TRACK));
-        let free = |y: i64| {
-            blocked.iter().all(|&(lo, hi)| y < lo || y > hi)
-                && taken.iter().all(|&(other, a, b, net)| {
-                    // One net may share its corridor; two nets keep a track apart.
-                    (net == from && other == y)
-                        || (other - y).abs() >= TRACK
-                        || b < from_col
-                        || to_col - 1 < a
-                })
+        taken_overlap.sort_unstable_by_key(|&(other, _)| other);
+        let taken_free = |y: i64| -> bool {
+            let lo = taken_overlap.partition_point(|&(other, _)| other <= y - TRACK);
+            for &(other, net) in &taken_overlap[lo..] {
+                if other >= y + TRACK {
+                    break;
+                }
+                if !(net == from && other == y) {
+                    return false;
+                }
+            }
+            true
         };
-        let cost = |y: i64| {
-            (y - exit_y).abs()
-                + (y - enter_y).abs()
-                + i64::from(y != exit_y)
-                + i64::from(y != enter_y)
+        // Fast path: if exit_y or enter_y is free, it achieves the theoretical
+        // minimum cost (0 if exit_y == enter_y, else |exit_y - enter_y| + 1),
+        // strictly better than any other candidate (which costs >= D + 2).
+        // Each column in `cols` is already sorted by `top[g]` with disjoint blocked intervals.
+        let direct_free = |y: i64| -> bool {
+            if !taken_free(y) {
+                return false;
+            }
+            for col_gates in &cols[from_col + 1..to_col] {
+                let ci = col_gates.partition_point(|&g| top[g] + drafts[g].stack + 12 < y);
+                if let Some(&g) = col_gates.get(ci) {
+                    if y >= top[g] - 12 {
+                        return false;
+                    }
+                }
+            }
+            true
         };
-        let y = candidates
-            .into_iter()
-            .filter(|&y| free(y))
-            .min_by_key(|&y| (cost(y), y))
-            .unwrap_or(floor);
+        let quick = if exit_y == enter_y {
+            direct_free(exit_y).then_some(exit_y)
+        } else {
+            let (first, second) = if exit_y < enter_y {
+                (exit_y, enter_y)
+            } else {
+                (enter_y, exit_y)
+            };
+            if direct_free(first) {
+                Some(first)
+            } else if direct_free(second) {
+                Some(second)
+            } else {
+                None
+            }
+        };
+        let y = if let Some(y) = quick {
+            y
+        } else {
+            blocked_raw.clear();
+            for &g in cols[from_col + 1..to_col].iter().flatten() {
+                blocked_raw.push((top[g] - 12, top[g] + drafts[g].stack + 12));
+            }
+            blocked_merged.clear();
+            let floor = if blocked_raw.is_empty() {
+                exit_y + 1
+            } else {
+                blocked_raw.sort_unstable();
+                let mut max_hi = i64::MIN;
+                for &(lo, hi) in &blocked_raw {
+                    max_hi = max_hi.max(hi);
+                    if let Some(last) = blocked_merged.last_mut() {
+                        if lo <= last.1 {
+                            last.1 = last.1.max(hi);
+                            continue;
+                        }
+                    }
+                    blocked_merged.push((lo, hi));
+                }
+                max_hi + 1
+            };
+            let free = |y: i64| -> bool {
+                let bi = blocked_merged.partition_point(|&(_, hi)| hi < y);
+                if let Some(&(lo, _)) = blocked_merged.get(bi) {
+                    if y >= lo {
+                        return false;
+                    }
+                }
+                taken_free(y)
+            };
+            let cost = |y: i64| {
+                (y - exit_y).abs()
+                    + (y - enter_y).abs()
+                    + i64::from(y != exit_y)
+                    + i64::from(y != enter_y)
+            };
+            let y_min = exit_y.min(enter_y);
+            let y_max = exit_y.max(enter_y);
+            let mut best: Option<(i64, i64)> = None;
+            let mut consider = |y: i64| -> bool {
+                let key = (cost(y), y);
+                if let Some(cur) = best {
+                    if key >= cur {
+                        return false;
+                    }
+                }
+                if free(y) {
+                    best = Some(key);
+                }
+                true
+            };
+            for &(lo, hi) in &blocked_raw {
+                for k in 0..8 {
+                    let y = lo - 1 - k * TRACK;
+                    if !consider(y) && y <= y_min {
+                        break;
+                    }
+                }
+                for k in 0..8 {
+                    let y = hi + 1 + k * TRACK;
+                    if !consider(y) && y >= y_max {
+                        break;
+                    }
+                }
+            }
+            for k in 0..64 {
+                let y = floor + k * TRACK;
+                if !consider(y) && y >= y_max {
+                    break;
+                }
+            }
+            best.map_or(floor, |(_, y)| y)
+        };
         taken.push((y, from_col, to_col - 1, from));
         corridor[index] = y;
     }
@@ -393,7 +492,7 @@ pub(crate) fn layout(net: &Netlist) -> Scene {
     }
 
     // Gate-to-gate wires, with a dot wherever one net branches.
-    let mut by_net: HashMap<usize, Vec<Vec<(i64, i64)>>> = HashMap::new();
+    let mut by_net: Vec<Vec<Vec<(i64, i64)>>> = vec![Vec::new(); drafts.len()];
     for link in &routed {
         let (from, to) = (&drafts[link.from], &drafts[link.to]);
         let (fc, tc) = (column(link.from), column(link.to));
@@ -412,7 +511,8 @@ pub(crate) fn layout(net: &Netlist) -> Scene {
         } else {
             0
         };
-        let mut points = vec![start];
+        let mut points = Vec::with_capacity(8);
+        points.push(start);
         match link.path {
             Path::Next => {
                 points.push((up_x, exit_y));
@@ -440,12 +540,12 @@ pub(crate) fn layout(net: &Netlist) -> Scene {
             link.port,
             enter_y,
         ));
-        by_net.entry(link.from).or_default().push(points);
+        by_net[link.from].push(points);
     }
-    let mut producers: Vec<usize> = by_net.keys().copied().collect();
-    producers.sort_unstable();
-    for producer in producers {
-        let paths = by_net.remove(&producer).unwrap();
+    for paths in by_net {
+        if paths.is_empty() {
+            continue;
+        }
         scene.dots.extend(crate::draw::junctions(&paths));
         scene.wires.extend(paths);
     }
@@ -544,8 +644,10 @@ fn order_tracks(
     drafts: &[Draft],
     column: &dyn Fn(usize) -> usize,
 ) {
-    // (gap, track, row, arrives from the left, net)
-    let mut pieces: Vec<(usize, usize, i64, bool, usize)> = Vec::new();
+    // Bucket arriving (left) and leaving (right) pieces by gap: (row, track, net).
+    let gaps = gap_tracks.len();
+    let mut arriving: Vec<Vec<(i64, usize, usize)>> = vec![Vec::new(); gaps];
+    let mut leaving: Vec<Vec<(i64, usize, usize)>> = vec![Vec::new(); gaps];
     for link in routed.iter() {
         let (fc, tc) = (column(link.from), column(link.to));
         let exit_y = top[link.from] + drafts[link.from].out_off;
@@ -553,21 +655,22 @@ fn order_tracks(
         let net = link.from;
         match link.path {
             Path::Next => {
-                pieces.push((fc, link.up, exit_y, true, net));
-                pieces.push((fc, link.up, enter_y, false, net));
+                arriving[fc].push((exit_y, link.up, net));
+                leaving[fc].push((enter_y, link.up, net));
             }
             Path::Through => {
-                pieces.push((tc - 1, link.down, exit_y, true, net));
-                pieces.push((tc - 1, link.down, enter_y, false, net));
+                arriving[tc - 1].push((exit_y, link.down, net));
+                leaving[tc - 1].push((enter_y, link.down, net));
             }
             Path::Detour => {
-                pieces.push((fc, link.up, exit_y, true, net));
-                pieces.push((fc, link.up, link.corridor, false, net));
-                pieces.push((tc - 1, link.down, link.corridor, true, net));
-                pieces.push((tc - 1, link.down, enter_y, false, net));
+                arriving[fc].push((exit_y, link.up, net));
+                leaving[fc].push((link.corridor, link.up, net));
+                arriving[tc - 1].push((link.corridor, link.down, net));
+                leaving[tc - 1].push((enter_y, link.down, net));
             }
         }
     }
+    let mut placed_by_gap: Vec<Option<Vec<usize>>> = vec![None; gaps];
     for (gap, tracks) in gap_tracks.iter().enumerate() {
         let n = tracks.len();
         if n < 2 {
@@ -575,18 +678,17 @@ fn order_tracks(
         }
         let mut before = vec![Vec::new(); n];
         let mut needs = vec![0usize; n];
-        let here: Vec<_> = pieces.iter().filter(|piece| piece.0 == gap).collect();
-        for a in &here {
-            for b in &here {
-                if a.3
-                    && !b.3
-                    && a.4 != b.4
-                    && a.1 != b.1
-                    && (a.2 - b.2).abs() < TRACK
-                    && !before[a.1].contains(&b.1)
-                {
-                    before[a.1].push(b.1);
-                    needs[b.1] += 1;
+        let leave = &mut leaving[gap];
+        leave.sort_unstable_by_key(|&(row, _, _)| row);
+        for &(a_row, a_track, a_net) in &arriving[gap] {
+            let lo = leave.partition_point(|&(b_row, _, _)| b_row <= a_row - TRACK);
+            for &(b_row, b_track, b_net) in &leave[lo..] {
+                if b_row >= a_row + TRACK {
+                    break;
+                }
+                if a_net != b_net && a_track != b_track && !before[a_track].contains(&b_track) {
+                    before[a_track].push(b_track);
+                    needs[b_track] += 1;
                 }
             }
         }
@@ -603,11 +705,16 @@ fn order_tracks(
                 needs[later] = needs[later].saturating_sub(1);
             }
         }
-        for link in routed.iter_mut() {
-            if link.path != Path::Through && column(link.from) == gap {
+        placed_by_gap[gap] = Some(placed);
+    }
+    for link in routed.iter_mut() {
+        if link.path != Path::Through {
+            if let Some(placed) = &placed_by_gap[column(link.from)] {
                 link.up = placed[link.up];
             }
-            if link.path != Path::Next && column(link.to) - 1 == gap {
+        }
+        if link.path != Path::Next {
+            if let Some(placed) = &placed_by_gap[column(link.to) - 1] {
                 link.down = placed[link.down];
             }
         }
@@ -629,6 +736,14 @@ fn writers(net: &Netlist) -> HashMap<&str, usize> {
 }
 
 fn drafts(net: &Netlist, writers: &HashMap<&str, usize>) -> Vec<Draft> {
+    let mut consumed: HashSet<&str> = HashSet::with_capacity(net.gates.len() * 2);
+    for gate in &net.gates {
+        for input in &gate.inputs {
+            if let Some(name) = operand_name(input) {
+                consumed.insert(name);
+            }
+        }
+    }
     net.gates
         .iter()
         .map(|gate| {
@@ -637,6 +752,7 @@ fn drafts(net: &Netlist, writers: &HashMap<&str, usize>) -> Vec<Draft> {
             let in_off = entry_offsets(gate.kind, h, n);
             let stack = in_off.iter().copied().max().unwrap_or(0).max(h);
             let result = gate.outputs.first().cloned().unwrap_or_default();
+            let live = !consumed.contains(result.as_str());
             Draft {
                 w,
                 h,
@@ -648,7 +764,7 @@ fn drafts(net: &Netlist, writers: &HashMap<&str, usize>) -> Vec<Draft> {
                     .iter()
                     .map(|input| primary_label(input, writers))
                     .collect(),
-                live: is_live(&result, &net.gates),
+                live,
                 result,
             }
         })
@@ -663,14 +779,6 @@ fn primary_label(input: &Operand, writers: &HashMap<&str, usize>) -> Option<(Str
         }
         Operand::Name(_) => None,
     }
-}
-
-fn is_live(result: &str, gates: &[Gate]) -> bool {
-    !gates.iter().any(|gate| {
-        gate.inputs
-            .iter()
-            .any(|input| operand_name(input) == Some(result))
-    })
 }
 
 fn links(net: &Netlist, writers: &HashMap<&str, usize>) -> Vec<(usize, usize, usize)> {

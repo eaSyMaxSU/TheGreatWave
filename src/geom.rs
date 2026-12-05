@@ -4,7 +4,6 @@ use crate::scheme::Scheme;
 use crate::w::push_i64;
 use crate::wave::{Code, Pat};
 use crate::{XS, YS};
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ClockKey {
@@ -17,8 +16,8 @@ pub(crate) struct ClockKey {
 
 pub(crate) struct Paint {
     pub body: Vec<u8>,
+    pub url_offsets: Vec<usize>,
     pub clocks: Vec<ClockKey>,
-    clock_ids: HashMap<ClockKey, usize>,
     pub hatch: bool,
     pub scheme: &'static Scheme,
     /// Solid or dashed subpaths waiting to share one `<path>`.
@@ -29,19 +28,26 @@ pub(crate) struct Paint {
 impl Paint {
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::with(&crate::scheme::LIGHT)
+        Self::with(&crate::scheme::LIGHT, 0)
     }
 
-    pub(crate) fn with(scheme: &'static Scheme) -> Self {
+    pub(crate) fn with(scheme: &'static Scheme, body_cap: usize) -> Self {
         Self {
-            body: Vec::new(),
+            body: Vec::with_capacity(body_cap),
+            url_offsets: Vec::with_capacity(8),
             clocks: Vec::new(),
-            clock_ids: HashMap::new(),
             hatch: false,
             scheme,
-            pending: Vec::new(),
+            pending: Vec::with_capacity(128),
             pending_dash: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn push_url_ref(&mut self, prefix: &[u8], id: &[u8]) {
+        self.body.extend_from_slice(prefix);
+        self.url_offsets.push(self.body.len());
+        self.body.extend_from_slice(id);
     }
 }
 
@@ -159,10 +165,14 @@ fn draw_clock(
         s3,
         extra,
     };
-    let id = *paint.clock_ids.entry(key).or_insert_with(|| {
-        paint.clocks.push(key);
-        paint.clocks.len() - 1
-    });
+    let id = match paint.clocks.iter().position(|k| *k == key) {
+        Some(id) => id,
+        None => {
+            let id = paint.clocks.len();
+            paint.clocks.push(key);
+            id
+        }
+    };
     let x_start = (at - skip) * XS;
     let x_end = (hi - skip) * XS;
 
@@ -192,7 +202,9 @@ fn draw_clock(
     push_i64(&mut paint.body, right - left);
     paint.body.extend_from_slice(b"\" height=\"");
     push_i64(&mut paint.body, YS + 4);
-    paint.body.extend_from_slice(b"\" fill=\"url(#k");
+    paint.body.extend_from_slice(b"\" fill=\"url(#");
+    paint.url_offsets.push(paint.body.len());
+    paint.body.push(b'k');
     push_i64(&mut paint.body, id as i64);
     paint.body.extend_from_slice(b")\" stroke=\"none\"/></g>");
     if complete {
@@ -302,38 +314,108 @@ fn end_kind(c: u8) -> End {
     }
 }
 
+// Format `n` into a stack buffer and return the valid ASCII slice.
+#[inline]
+fn fmt_i64(buf: &mut [u8; 24], n: i64) -> &[u8] {
+    const DEC: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+    let mut i = buf.len();
+    let mut v = n.unsigned_abs();
+    while v >= 100 {
+        let d = (v % 100) as usize * 2;
+        v /= 100;
+        i -= 2;
+        buf[i] = DEC[d];
+        buf[i + 1] = DEC[d + 1];
+    }
+    if v < 10 {
+        i -= 1;
+        buf[i] = b'0' + v as u8;
+    } else {
+        let d = v as usize * 2;
+        i -= 2;
+        buf[i] = DEC[d];
+        buf[i + 1] = DEC[d + 1];
+    }
+    if n < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
 // A transition occupies x+3..x+9, with its crossing at x+6. Keeping the
 // same crossing for every state makes bus labels and timing nodes line up.
 fn band_band(paint: &mut Paint, x: i64, fill1: &str, fill2: &str) {
     flush_pending(paint);
-    open(&mut paint.body);
-    cmd_m(&mut paint.body, x, 0);
-    cmd_l(&mut paint.body, x + 3, 0);
-    cmd_l(&mut paint.body, x + 6, YS / 2);
-    cmd_l(&mut paint.body, x + 3, YS);
-    cmd_l(&mut paint.body, x, YS);
-    close_fill(&mut paint.body, fill1);
-    open(&mut paint.body);
-    cmd_m(&mut paint.body, x + XS, 0);
-    cmd_l(&mut paint.body, x + 9, 0);
-    cmd_l(&mut paint.body, x + 6, YS / 2);
-    cmd_l(&mut paint.body, x + 9, YS);
-    cmd_l(&mut paint.body, x + XS, YS);
-    close_fill(&mut paint.body, fill2);
+    let mut bx0 = [0u8; 24];
+    let mut bx3 = [0u8; 24];
+    let mut bx6 = [0u8; 24];
+    let mut bx9 = [0u8; 24];
+    let mut bx20 = [0u8; 24];
+    let sx0 = fmt_i64(&mut bx0, x);
+    let sx3 = fmt_i64(&mut bx3, x + 3);
+    let sx6 = fmt_i64(&mut bx6, x + 6);
+    let sx9 = fmt_i64(&mut bx9, x + 9);
+    let sx20 = fmt_i64(&mut bx20, x + XS);
+
+    let body = &mut paint.body;
+    body.reserve(280);
+    body.extend_from_slice(b"<path d=\"M");
+    body.extend_from_slice(sx0);
+    body.extend_from_slice(b" 0L");
+    body.extend_from_slice(sx3);
+    body.extend_from_slice(b" 0L");
+    body.extend_from_slice(sx6);
+    body.extend_from_slice(b" 10L");
+    body.extend_from_slice(sx3);
+    body.extend_from_slice(b" 20L");
+    body.extend_from_slice(sx0);
+    body.extend_from_slice(b" 20");
+    close_fill_tracked(body, &mut paint.url_offsets, fill1);
+
+    let body = &mut paint.body;
+    body.extend_from_slice(b"<path d=\"M");
+    body.extend_from_slice(sx20);
+    body.extend_from_slice(b" 0L");
+    body.extend_from_slice(sx9);
+    body.extend_from_slice(b" 0L");
+    body.extend_from_slice(sx6);
+    body.extend_from_slice(b" 10L");
+    body.extend_from_slice(sx9);
+    body.extend_from_slice(b" 20L");
+    body.extend_from_slice(sx20);
+    body.extend_from_slice(b" 20");
+    close_fill_tracked(body, &mut paint.url_offsets, fill2);
+
     stroke(paint, false, |body| {
-        cmd_m(body, x, 0);
-        cmd_l(body, x + 3, 0);
-        cmd_l(body, x + 9, YS);
-        cmd_l(body, x + XS, YS);
-        cmd_m(body, x, YS);
-        cmd_l(body, x + 3, YS);
-        cmd_l(body, x + 9, 0);
-        cmd_l(body, x + XS, 0);
+        body.reserve(128);
+        body.push(b'M');
+        body.extend_from_slice(sx0);
+        body.extend_from_slice(b" 0L");
+        body.extend_from_slice(sx3);
+        body.extend_from_slice(b" 0L");
+        body.extend_from_slice(sx9);
+        body.extend_from_slice(b" 20L");
+        body.extend_from_slice(sx20);
+        body.extend_from_slice(b" 20M");
+        body.extend_from_slice(sx0);
+        body.extend_from_slice(b" 20L");
+        body.extend_from_slice(sx3);
+        body.extend_from_slice(b" 20L");
+        body.extend_from_slice(sx9);
+        body.extend_from_slice(b" 0L");
+        body.extend_from_slice(sx20);
+        body.extend_from_slice(b" 0");
     });
 }
 
 fn line_band(paint: &mut Paint, x: i64, y: i64, dash: bool, fill: &str) {
     flush_pending(paint);
+    paint.body.reserve(128);
     open(&mut paint.body);
     cmd_m(&mut paint.body, x + 3, y);
     cmd_l(&mut paint.body, x + 9, 0);
@@ -341,7 +423,7 @@ fn line_band(paint: &mut Paint, x: i64, y: i64, dash: bool, fill: &str) {
     cmd_l(&mut paint.body, x + XS, YS);
     cmd_l(&mut paint.body, x + 9, YS);
     paint.body.push(b'Z');
-    close_fill(&mut paint.body, fill);
+    close_fill_tracked(&mut paint.body, &mut paint.url_offsets, fill);
     hline(paint, x, 3, y, dash);
     stroke(paint, false, |body| {
         cmd_m(body, x + XS, 0);
@@ -354,6 +436,7 @@ fn line_band(paint: &mut Paint, x: i64, y: i64, dash: bool, fill: &str) {
 
 fn band_line(paint: &mut Paint, x: i64, fill: &str, y: i64, dash: bool) {
     flush_pending(paint);
+    paint.body.reserve(128);
     open(&mut paint.body);
     cmd_m(&mut paint.body, x, 0);
     cmd_l(&mut paint.body, x + 3, 0);
@@ -361,7 +444,7 @@ fn band_line(paint: &mut Paint, x: i64, fill: &str, y: i64, dash: bool) {
     cmd_l(&mut paint.body, x + 3, YS);
     cmd_l(&mut paint.body, x, YS);
     paint.body.push(b'Z');
-    close_fill(&mut paint.body, fill);
+    close_fill_tracked(&mut paint.body, &mut paint.url_offsets, fill);
     stroke(paint, false, |body| {
         cmd_m(body, x, 0);
         cmd_l(body, x + 3, 0);
@@ -389,11 +472,20 @@ fn hline(paint: &mut Paint, x: i64, w: i64, y: i64, dash: bool) {
 }
 
 fn rails(paint: &mut Paint, x: i64, w: i64) {
+    let mut bx = [0u8; 24];
+    let mut bxw = [0u8; 24];
+    let sx = fmt_i64(&mut bx, x);
+    let sxw = fmt_i64(&mut bxw, x + w);
     stroke(paint, false, |body| {
-        cmd_m(body, x, 0);
-        cmd_h(body, x + w);
-        cmd_m(body, x, YS);
-        cmd_h(body, x + w);
+        body.reserve(64);
+        body.push(b'M');
+        body.extend_from_slice(sx);
+        body.extend_from_slice(b" 0H");
+        body.extend_from_slice(sxw);
+        body.push(b'M');
+        body.extend_from_slice(sx);
+        body.extend_from_slice(b" 20H");
+        body.extend_from_slice(sxw);
     });
 }
 
@@ -497,23 +589,38 @@ fn edge_d(body: &mut Vec<u8>, code: Code, x0: i64, x1: i64) {
 fn rect(paint: &mut Paint, x: i64, y: i64, w: i64, h: i64, fill: &str) {
     flush_pending(paint);
     let body = &mut paint.body;
+    body.reserve(96);
     body.extend_from_slice(b"<rect x=\"");
     push_i64(body, x);
-    body.extend_from_slice(b"\" y=\"");
-    push_i64(body, y);
-    body.extend_from_slice(b"\" width=\"");
-    push_i64(body, w);
-    body.extend_from_slice(b"\" height=\"");
-    push_i64(body, h);
-    body.extend_from_slice(b"\" fill=\"");
-    body.extend_from_slice(fill.as_bytes());
+    if y == 0 && h == 20 {
+        body.extend_from_slice(b"\" y=\"0\" width=\"");
+        push_i64(body, w);
+        body.extend_from_slice(b"\" height=\"20\" fill=\"");
+    } else {
+        body.extend_from_slice(b"\" y=\"");
+        push_i64(body, y);
+        body.extend_from_slice(b"\" width=\"");
+        push_i64(body, w);
+        body.extend_from_slice(b"\" height=\"");
+        push_i64(body, h);
+        body.extend_from_slice(b"\" fill=\"");
+    }
+    if let Some(rest) = fill.strip_prefix("url(#") {
+        body.extend_from_slice(b"url(#");
+        paint.url_offsets.push(body.len());
+        body.extend_from_slice(rest.as_bytes());
+    } else {
+        body.extend_from_slice(fill.as_bytes());
+    }
     body.extend_from_slice(b"\" stroke=\"none\"/>");
 }
 
+#[inline]
 fn open(body: &mut Vec<u8>) {
     body.extend_from_slice(b"<path d=\"");
 }
 
+#[inline]
 fn close_stroke(body: &mut Vec<u8>, dash: bool) {
     body.push(b'"');
     if dash {
@@ -522,12 +629,27 @@ fn close_stroke(body: &mut Vec<u8>, dash: bool) {
     body.extend_from_slice(b"/>");
 }
 
+#[inline]
 fn close_fill(body: &mut Vec<u8>, fill: &str) {
     body.extend_from_slice(b"\" fill=\"");
     body.extend_from_slice(fill.as_bytes());
     body.extend_from_slice(b"\" stroke=\"none\"/>");
 }
 
+#[inline]
+fn close_fill_tracked(body: &mut Vec<u8>, url_offsets: &mut Vec<usize>, fill: &str) {
+    body.extend_from_slice(b"\" fill=\"");
+    if let Some(rest) = fill.strip_prefix("url(#") {
+        body.extend_from_slice(b"url(#");
+        url_offsets.push(body.len());
+        body.extend_from_slice(rest.as_bytes());
+    } else {
+        body.extend_from_slice(fill.as_bytes());
+    }
+    body.extend_from_slice(b"\" stroke=\"none\"/>");
+}
+
+#[inline]
 fn cmd_m(body: &mut Vec<u8>, x: i64, y: i64) {
     body.push(b'M');
     push_i64(body, x);
@@ -535,6 +657,7 @@ fn cmd_m(body: &mut Vec<u8>, x: i64, y: i64) {
     push_i64(body, y);
 }
 
+#[inline]
 fn cmd_l(body: &mut Vec<u8>, x: i64, y: i64) {
     body.push(b'L');
     push_i64(body, x);
@@ -542,11 +665,13 @@ fn cmd_l(body: &mut Vec<u8>, x: i64, y: i64) {
     push_i64(body, y);
 }
 
+#[inline]
 fn cmd_h(body: &mut Vec<u8>, x: i64) {
     body.push(b'H');
     push_i64(body, x);
 }
 
+#[inline]
 fn cmd_v(body: &mut Vec<u8>, y: i64) {
     body.push(b'V');
     push_i64(body, y);

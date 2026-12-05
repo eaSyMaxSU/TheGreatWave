@@ -3,13 +3,13 @@
 use crate::geom::{self, Paint};
 use crate::scan::{node_slots, Body, Cap, Doc, Edge, Slot, Tick};
 use crate::scheme::Scheme;
-use crate::w::{prettify, push_esc, push_f64, push_i64};
+use crate::w::{prettify_in_place, push_esc, push_f64, push_i64};
 use crate::wave;
 use crate::width::text_width;
 use crate::{Error, TGO, XLABEL, XS, Y0, YM, YO, YS};
 
-struct Ev {
-    name: String,
+struct Ev<'a> {
+    name: &'a str,
     x: f64,
     y: f64,
 }
@@ -166,8 +166,17 @@ pub(crate) fn write_themed(
     let n = doc.lanes.len() as i64;
     let gy = n * YO;
     let plot_width = xmax * XS as f64;
-    let mut paint = Paint::with(scheme);
-    let mut events = Vec::new();
+    let est_body: usize = waves
+        .iter()
+        .map(|w| {
+            256 + w
+                .as_ref()
+                .map_or(0, |w| w.pats.len() * 384 + w.markers.len() * 80)
+        })
+        .sum::<usize>()
+        .saturating_add(512);
+    let mut paint = Paint::with(scheme, est_body);
+    let mut events: Vec<Ev<'_>> = Vec::new();
     let grid = if doc.marks && gy > 0 {
         grid_geom(doc.hscale, xmax, gy)
     } else {
@@ -189,14 +198,14 @@ pub(crate) fn write_themed(
             .body
             .extend_from_slice(b"\" font-weight=\"500\" xml:space=\"preserve\">");
         push_esc(&mut paint.body, &lane.name);
-        paint.body.extend_from_slice(b"</text><g clip-path=\"url(#");
-        paint
-            .body
-            .extend_from_slice(if lane.phase * 2.0 + doc.xmin as f64 > 0.0 {
+        paint.push_url_ref(
+            b"</text><g clip-path=\"url(#",
+            if lane.phase * 2.0 + doc.xmin as f64 > 0.0 {
                 b"lane-crop"
             } else {
                 b"lane-clip"
-            });
+            },
+        );
         paint.body.extend_from_slice(b")\">");
         let dx = frac_dx(lane.phase, doc.xmin);
         paint.body.extend_from_slice(b"<g transform=\"translate(");
@@ -313,17 +322,15 @@ pub(crate) fn write_themed(
                 let x = origin - XS as f64 * phase + XLABEL as f64;
                 let y = idx as f64 * YO as f64 + Y0 as f64 + YS as f64 * 0.5;
                 events.push(Ev {
-                    name: name.clone(),
+                    name: name.as_str(),
                     x,
                     y,
                 });
             }
         }
     }
-    paint
-        .body
-        .extend_from_slice(b"<g clip-path=\"url(#plot-clip)\">");
-    write_arcs(&mut paint.body, doc, &events, plot_width, scheme)?;
+    paint.push_url_ref(b"<g clip-path=\"url(#", b"plot-clip)\">");
+    write_arcs(&mut paint, doc, &events, plot_width, scheme)?;
     if let Some(g) = &doc.gaps {
         draw_gap_string(
             &mut paint.body,
@@ -357,51 +364,63 @@ pub(crate) fn write_themed(
         scheme,
     );
 
-    out.extend_from_slice(b"<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"tgw\" role=\"img\" aria-labelledby=\"diagram-title\" width=\"");
-    push_f64(out, width);
-    out.extend_from_slice(b"\" height=\"");
-    push_i64(out, height);
-    out.extend_from_slice(b"\" viewBox=\"0 0 ");
-    push_f64(out, width);
-    out.push(b' ');
-    push_i64(out, height);
-    out.extend_from_slice(b"\" overflow=\"hidden\" font-family=\"Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif\" font-size=\"12\" fill=\"");
-    out.extend_from_slice(scheme.text.as_bytes());
-    out.extend_from_slice(b"\" stroke-linejoin=\"round\"><title id=\"diagram-title\">");
+    let mut header = Vec::with_capacity(2048 + doc.lanes.len() * 16 + paint.clocks.len() * 256);
+    let mut header_offsets = Vec::with_capacity(12 + paint.clocks.len());
+    header.extend_from_slice(
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"tgw\" role=\"img\" aria-labelledby=\"",
+    );
+    header_offsets.push(header.len());
+    header.extend_from_slice(b"diagram-title\" width=\"");
+    push_f64(&mut header, width);
+    header.extend_from_slice(b"\" height=\"");
+    push_i64(&mut header, height);
+    header.extend_from_slice(b"\" viewBox=\"0 0 ");
+    push_f64(&mut header, width);
+    header.push(b' ');
+    push_i64(&mut header, height);
+    header.extend_from_slice(b"\" overflow=\"hidden\" font-family=\"Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif\" font-size=\"12\" fill=\"");
+    header.extend_from_slice(scheme.text.as_bytes());
+    header.extend_from_slice(b"\" stroke-linejoin=\"round\"><title id=\"");
+    header_offsets.push(header.len());
+    header.extend_from_slice(b"diagram-title\">");
     if let Some(title) = &doc.head.text {
-        push_esc(out, title);
+        push_esc(&mut header, title);
     } else {
-        out.extend_from_slice(b"Signal timing diagram");
+        header.extend_from_slice(b"Signal timing diagram");
     }
-    out.extend_from_slice(b"</title><desc>");
-    push_i64(out, n);
-    out.extend_from_slice(b" signal lanes");
+    header.extend_from_slice(b"</title><desc>");
+    push_i64(&mut header, n);
+    header.extend_from_slice(b" signal lanes");
     for lane in &doc.lanes {
         if !lane.name.is_empty() {
-            out.extend_from_slice(b"; ");
-            push_esc(out, &lane.name);
+            header.extend_from_slice(b"; ");
+            push_esc(&mut header, &lane.name);
         }
     }
-    out.extend_from_slice(b"</desc><defs>");
+    header.extend_from_slice(b"</desc><defs>");
     if !doc.edges.is_empty() {
-        write_markers(out, scheme);
+        write_markers(&mut header, &mut header_offsets, scheme);
     }
     if paint.hatch {
-        out.extend_from_slice(
-            b"<pattern id=\"xh\" width=\"6\" height=\"6\" patternUnits=\"userSpaceOnUse\"><rect width=\"6\" height=\"6\" fill=\"",
+        header.extend_from_slice(b"<pattern id=\"");
+        header_offsets.push(header.len());
+        header.extend_from_slice(
+            b"xh\" width=\"6\" height=\"6\" patternUnits=\"userSpaceOnUse\"><rect width=\"6\" height=\"6\" fill=\"",
         );
-        out.extend_from_slice(scheme.hatch_fill.as_bytes());
-        out.extend_from_slice(
+        header.extend_from_slice(scheme.hatch_fill.as_bytes());
+        header.extend_from_slice(
             b"\"/><path d=\"M-1,1 L1,-1 M0,6 L6,0 M5,7 L7,5\" fill=\"none\" stroke=\"",
         );
-        out.extend_from_slice(scheme.hatch_line.as_bytes());
-        out.extend_from_slice(b"\" stroke-width=\"0.7\"/></pattern>");
+        header.extend_from_slice(scheme.hatch_line.as_bytes());
+        header.extend_from_slice(b"\" stroke-width=\"0.7\"/></pattern>");
     }
     for (i, key) in paint.clocks.iter().enumerate() {
-        geom::write_clock_pattern(out, i, key, scheme.ink);
+        header_offsets.push(header.len() + "<pattern id=\"".len());
+        geom::write_clock_pattern(&mut header, i, key, scheme.ink);
     }
     clip_rect(
-        out,
+        &mut header,
+        &mut header_offsets,
         "lane-clip",
         -4.0,
         -4.0,
@@ -409,7 +428,8 @@ pub(crate) fn write_themed(
         YS as f64 + 8.0,
     );
     clip_rect(
-        out,
+        &mut header,
+        &mut header_offsets,
         "lane-crop",
         0.0,
         -4.0,
@@ -418,7 +438,8 @@ pub(crate) fn write_themed(
     );
     let left_clip = if doc.xmin > 0 { 0.0 } else { -4.0 };
     clip_rect(
-        out,
+        &mut header,
+        &mut header_offsets,
         "plot-clip",
         left_clip,
         -4.0,
@@ -426,49 +447,76 @@ pub(crate) fn write_themed(
         gy as f64 + 8.0,
     );
     if let Some(g) = &grid {
-        out.extend_from_slice(b"<pattern id=\"gd\" width=\"");
-        push_i64(out, g.step);
-        out.extend_from_slice(b"\" height=\"");
-        push_i64(out, g.height);
-        out.extend_from_slice(b"\" patternUnits=\"userSpaceOnUse\"><path d=\"M0.5,0 V");
-        push_i64(out, g.height);
-        out.extend_from_slice(b"\" fill=\"none\" stroke=\"");
-        out.extend_from_slice(scheme.grid.as_bytes());
-        out.extend_from_slice(b"\" stroke-width=\"1\" stroke-dasharray=\"2,4\"/></pattern>");
+        header.extend_from_slice(b"<pattern id=\"");
+        header_offsets.push(header.len());
+        header.extend_from_slice(b"gd\" width=\"");
+        push_i64(&mut header, g.step);
+        header.extend_from_slice(b"\" height=\"");
+        push_i64(&mut header, g.height);
+        header.extend_from_slice(b"\" patternUnits=\"userSpaceOnUse\"><path d=\"M0.5,0 V");
+        push_i64(&mut header, g.height);
+        header.extend_from_slice(b"\" fill=\"none\" stroke=\"");
+        header.extend_from_slice(scheme.grid.as_bytes());
+        header.extend_from_slice(b"\" stroke-width=\"1\" stroke-dasharray=\"2,4\"/></pattern>");
     }
-    out.extend_from_slice(b"</defs><rect width=\"");
-    push_f64(out, width);
-    out.extend_from_slice(b"\" height=\"");
-    push_i64(out, height);
-    out.extend_from_slice(b"\" fill=\"");
-    out.extend_from_slice(scheme.paper.as_bytes());
-    out.extend_from_slice(b"\"/><g transform=\"translate(");
-    push_f64(out, xg + 0.5);
-    out.push(b',');
-    push_f64(out, yhead as f64 + 0.5);
-    out.extend_from_slice(b")\">");
+    header.extend_from_slice(b"</defs><rect width=\"");
+    push_f64(&mut header, width);
+    header.extend_from_slice(b"\" height=\"");
+    push_i64(&mut header, height);
+    header.extend_from_slice(b"\" fill=\"");
+    header.extend_from_slice(scheme.paper.as_bytes());
+    header.extend_from_slice(b"\"/><g transform=\"translate(");
+    push_f64(&mut header, xg + 0.5);
+    header.push(b',');
+    push_f64(&mut header, yhead as f64 + 0.5);
+    header.extend_from_slice(b")\">");
     if let Some(g) = &grid {
-        out.extend_from_slice(b"<rect x=\"0\" y=\"0\" width=\"");
-        push_f64(out, g.width);
-        out.extend_from_slice(b"\" height=\"");
-        push_i64(out, g.height);
-        out.extend_from_slice(b"\" fill=\"url(#gd)\" stroke=\"none\"/>");
+        header.extend_from_slice(b"<rect x=\"0\" y=\"0\" width=\"");
+        push_f64(&mut header, g.width);
+        header.extend_from_slice(b"\" height=\"");
+        push_i64(&mut header, g.height);
+        header.extend_from_slice(b"\" fill=\"url(#");
+        header_offsets.push(header.len());
+        header.extend_from_slice(b"gd)\" stroke=\"none\"/>");
     }
-    out.extend_from_slice(&paint.body);
-    out.extend_from_slice(b"</g>");
-    write_groups(out, doc, yhead, scheme);
-    out.extend_from_slice(b"</svg>");
-    scope_ids(out);
+
+    let mut suffix = Vec::with_capacity(16 + doc.groups.len() * 192);
+    suffix.extend_from_slice(b"</g>");
+    write_groups(&mut suffix, doc, yhead, scheme);
+    suffix.extend_from_slice(b"</svg>");
+
+    let mut hasher = ScopeHasher::new();
+    hasher.update(&header);
+    hasher.update(&paint.body);
+    hasher.update(&suffix);
+    let prefix = hasher.finish();
+
+    let total_len = header.len()
+        + paint.body.len()
+        + suffix.len()
+        + (header_offsets.len() + paint.url_offsets.len()) * prefix.len();
+    out.reserve(total_len);
+    copy_with_prefix(out, &header, &header_offsets, &prefix);
+    copy_with_prefix(out, &paint.body, &paint.url_offsets, &prefix);
+    out.extend_from_slice(&suffix);
+
     if indent > 0 {
-        let pretty = prettify(out, indent);
-        out.clear();
-        out.extend_from_slice(&pretty);
+        prettify_in_place(out, indent);
     }
     Ok(())
 }
 
-fn clip_rect(out: &mut Vec<u8>, id: &str, x: f64, y: f64, width: f64, height: f64) {
+fn clip_rect(
+    out: &mut Vec<u8>,
+    offsets: &mut Vec<usize>,
+    id: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) {
     out.extend_from_slice(b"<clipPath id=\"");
+    offsets.push(out.len());
     out.extend_from_slice(id.as_bytes());
     out.extend_from_slice(b"\" clipPathUnits=\"userSpaceOnUse\"><rect x=\"");
     push_f64(out, x);
@@ -481,58 +529,114 @@ fn clip_rect(out: &mut Vec<u8>, id: &str, x: f64, y: f64, width: f64, height: f6
     out.extend_from_slice(b"\"/></clipPath>");
 }
 
-// A stable document namespace prevents paint servers in different inline SVGs
-// from resolving to one another. Identical diagrams can safely share definitions.
-pub(crate) fn scope_ids(out: &mut Vec<u8>) {
-    // Hash eight bytes at a time: a byte-by-byte dependent multiply dominated
-    // rendering time for dense buses. The fixed little-endian hash is stable
-    // across platforms and includes the complete rendered document.
-    let mut lanes = [
-        0xcbf29ce484222325_u64,
-        0x9e3779b97f4a7c15,
-        0x517cc1b727220a95,
-        0x6eed0e9da4d94a4f,
-    ];
-    let (blocks, rest) = out.as_chunks::<32>();
-    for block in blocks {
+#[inline]
+fn copy_with_prefix(out: &mut Vec<u8>, src: &[u8], offsets: &[usize], prefix: &[u8; 21]) {
+    let mut prev = 0;
+    for &at in offsets {
+        out.extend_from_slice(&src[prev..at]);
+        out.extend_from_slice(prefix);
+        prev = at;
+    }
+    out.extend_from_slice(&src[prev..]);
+}
+
+// Streaming equivalent of the 4-lane 32-byte chunked FNV-1a document hash.
+pub(crate) struct ScopeHasher {
+    lanes: [u64; 4],
+    tail: [u8; 32],
+    tail_len: usize,
+    total_len: usize,
+}
+
+impl ScopeHasher {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            lanes: [
+                0xcbf29ce484222325_u64,
+                0x9e3779b97f4a7c15,
+                0x517cc1b727220a95,
+                0x6eed0e9da4d94a4f,
+            ],
+            tail: [0u8; 32],
+            tail_len: 0,
+            total_len: 0,
+        }
+    }
+
+    #[inline]
+    fn mix_block(lanes: &mut [u64; 4], block: &[u8; 32]) {
         for (state, word) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
             *state = (*state ^ u64::from_le_bytes(*word)).wrapping_mul(0x100000001b3);
         }
     }
-    let mut hash = out.len() as u64;
-    for state in lanes {
-        hash = (hash ^ state).wrapping_mul(0x100000001b3);
-    }
-    for &byte in rest {
-        hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
-    }
-    hash ^= hash >> 32;
-    let svg = std::str::from_utf8(out).expect("SVG writer preserves UTF-8");
-    let mut offsets = Vec::new();
-    let header = &svg[..svg.find("</defs>").unwrap_or(svg.len())];
-    for token in [" id=\"", " aria-labelledby=\""] {
-        offsets.extend(header.match_indices(token).map(|(i, _)| i + token.len()));
-    }
-    let mut cursor = 0;
-    let mut in_tag = false;
-    for (i, _) in svg.match_indices("url(#") {
-        if let Some(boundary) = svg[cursor..i].rfind(['<', '>']) {
-            in_tag = svg.as_bytes()[cursor + boundary] == b'<';
+
+    #[inline]
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len += bytes.len();
+        if self.tail_len > 0 {
+            let need = 32 - self.tail_len;
+            if bytes.len() < need {
+                self.tail[self.tail_len..self.tail_len + bytes.len()].copy_from_slice(bytes);
+                self.tail_len += bytes.len();
+                return;
+            }
+            self.tail[self.tail_len..32].copy_from_slice(&bytes[..need]);
+            Self::mix_block(&mut self.lanes, &self.tail);
+            self.tail_len = 0;
+            bytes = &bytes[need..];
         }
-        if in_tag {
-            offsets.push(i + 5);
+        let (blocks, rest) = bytes.as_chunks::<32>();
+        let [mut l0, mut l1, mut l2, mut l3] = self.lanes;
+        for block in blocks {
+            let w = block.as_chunks::<8>().0;
+            l0 = (l0 ^ u64::from_le_bytes(w[0])).wrapping_mul(0x100000001b3);
+            l1 = (l1 ^ u64::from_le_bytes(w[1])).wrapping_mul(0x100000001b3);
+            l2 = (l2 ^ u64::from_le_bytes(w[2])).wrapping_mul(0x100000001b3);
+            l3 = (l3 ^ u64::from_le_bytes(w[3])).wrapping_mul(0x100000001b3);
         }
-        cursor = i + 5;
+        self.lanes = [l0, l1, l2, l3];
+        if !rest.is_empty() {
+            self.tail[..rest.len()].copy_from_slice(rest);
+            self.tail_len = rest.len();
+        }
     }
-    offsets.sort_unstable();
-    let prefix = format!("tgw-{hash:016x}-");
+
+    #[inline]
+    pub(crate) fn finish(self) -> [u8; 21] {
+        let mut hash = self.total_len as u64;
+        for state in self.lanes {
+            hash = (hash ^ state).wrapping_mul(0x100000001b3);
+        }
+        for &byte in &self.tail[..self.tail_len] {
+            hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
+        }
+        hash ^= hash >> 32;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut prefix = *b"tgw-0000000000000000-";
+        let mut v = hash;
+        for i in (4..20).rev() {
+            prefix[i] = HEX[(v & 0xf) as usize];
+            v >>= 4;
+        }
+        prefix
+    }
+}
+
+// A stable document namespace prevents paint servers in different inline SVGs
+// from resolving to one another. Identical diagrams can safely share definitions.
+pub(crate) fn scope_fixed_ids(out: &mut Vec<u8>, offsets: &[usize]) {
+    let mut hasher = ScopeHasher::new();
+    hasher.update(out);
+    let prefix = hasher.finish();
     let old_len = out.len();
-    out.resize(old_len + offsets.len() * prefix.len(), 0);
+    let plen = prefix.len();
+    out.resize(old_len + offsets.len() * plen, 0);
     let mut end = old_len;
-    for (index, start) in offsets.into_iter().enumerate().rev() {
-        let shift = (index + 1) * prefix.len();
+    for (index, &start) in offsets.iter().enumerate().rev() {
+        let shift = (index + 1) * plen;
         out.copy_within(start..end, start + shift);
-        out[start + index * prefix.len()..start + shift].copy_from_slice(prefix.as_bytes());
+        out[start + index * plen..start + shift].copy_from_slice(&prefix);
         end = start;
     }
 }
@@ -567,17 +671,23 @@ fn grid_geom(hscale: i32, xmax: f64, gy: i64) -> Option<Grid> {
     })
 }
 
-fn write_markers(body: &mut Vec<u8>, scheme: &Scheme) {
+fn write_markers(body: &mut Vec<u8>, offsets: &mut Vec<usize>, scheme: &Scheme) {
+    body.extend_from_slice(b"<marker id=\"");
+    offsets.push(body.len());
     body.extend_from_slice(
-        b"<marker id=\"arrowhead\" viewBox=\"0 -4 11 8\" refX=\"11\" refY=\"0\" markerWidth=\"8\" markerHeight=\"6\" orient=\"auto\" markerUnits=\"strokeWidth\"><path d=\"M0,-4 L11,0 L0,4 Z\" fill=\"",
+        b"arrowhead\" viewBox=\"0 -4 11 8\" refX=\"11\" refY=\"0\" markerWidth=\"8\" markerHeight=\"6\" orient=\"auto\" markerUnits=\"strokeWidth\"><path d=\"M0,-4 L11,0 L0,4 Z\" fill=\"",
     );
     body.extend_from_slice(scheme.bracket.as_bytes());
+    body.extend_from_slice(b"\"/></marker><marker id=\"");
+    offsets.push(body.len());
     body.extend_from_slice(
-        b"\"/></marker><marker id=\"arrowtail\" viewBox=\"-11 -4 11 8\" refX=\"-11\" refY=\"0\" markerWidth=\"8\" markerHeight=\"6\" orient=\"auto\" markerUnits=\"strokeWidth\"><path d=\"M0,-4 L-11,0 L0,4 Z\" fill=\"",
+        b"arrowtail\" viewBox=\"-11 -4 11 8\" refX=\"-11\" refY=\"0\" markerWidth=\"8\" markerHeight=\"6\" orient=\"auto\" markerUnits=\"strokeWidth\"><path d=\"M0,-4 L-11,0 L0,4 Z\" fill=\"",
     );
     body.extend_from_slice(scheme.bracket.as_bytes());
+    body.extend_from_slice(b"\"/></marker><marker id=\"");
+    offsets.push(body.len());
     body.extend_from_slice(
-        b"\"/></marker><marker id=\"tee\" viewBox=\"0 0 2 6\" refX=\"1\" refY=\"3\" markerWidth=\"2\" markerHeight=\"6\" orient=\"auto\"><path d=\"M1,0 L1,6\" stroke=\"",
+        b"tee\" viewBox=\"0 0 2 6\" refX=\"1\" refY=\"3\" markerWidth=\"2\" markerHeight=\"6\" orient=\"auto\"><path d=\"M1,0 L1,6\" stroke=\"",
     );
     body.extend_from_slice(scheme.bracket.as_bytes());
     body.extend_from_slice(b"\" stroke-width=\"2\"/></marker>");
@@ -670,84 +780,86 @@ fn ou_span(body: &mut Vec<u8>, start: f64, end: f64, color: &str, arrow: bool, w
     }
 }
 
-fn write_arcs(
-    body: &mut Vec<u8>,
-    doc: &Doc,
-    events: &[Ev],
+fn write_arcs<'a>(
+    paint: &mut Paint,
+    doc: &'a Doc,
+    events: &[Ev<'a>],
     width: f64,
     scheme: &Scheme,
 ) -> Result<(), Error> {
-    let mut lookup = std::collections::HashMap::with_capacity(events.len());
-    let mut defined = Vec::new();
-    for ev in events {
-        if !lookup.contains_key(&ev.name) {
-            defined.push(ev.name.clone());
-        }
-        lookup.entry(ev.name.clone()).or_insert(ev);
+    if doc.edges.is_empty() && events.is_empty() {
+        return Ok(());
     }
-    let mut labels = Vec::new();
-    for edge in &doc.edges {
-        let mut missing = Vec::new();
-        if !lookup.contains_key(&edge.from) {
-            missing.push(edge.from.as_str());
-        }
-        if edge.to != edge.from && !lookup.contains_key(&edge.to) {
-            missing.push(edge.to.as_str());
-        }
-        if !missing.is_empty() {
-            let nodes = if defined.is_empty() {
-                "none".to_string()
-            } else {
-                defined.join(" ")
-            };
-            return Err(Error {
-                offset: edge.offset,
-                message: format!(
-                    "{}: node {} is not defined; nodes are {nodes}",
-                    edge_sentence(edge),
-                    missing.join(" and ")
-                ),
+    let mut labels: Vec<(f64, f64, &'a str)> = Vec::new();
+    if !doc.edges.is_empty() {
+        let mut lookup: std::collections::HashMap<&'a str, &Ev<'a>> =
+            std::collections::HashMap::with_capacity(events.len());
+        let mut defined: Vec<&'a str> = Vec::new();
+        for ev in events {
+            lookup.entry(ev.name).or_insert_with(|| {
+                defined.push(ev.name);
+                ev
             });
         }
-        let a = lookup[&edge.from];
-        let b = lookup[&edge.to];
-        if a.x.max(b.x) < 0.0 || a.x.min(b.x) > width {
-            continue;
-        }
-        let (d, style, lx, ly) = arc_shape(
-            &edge.shape,
-            a.x,
-            a.y,
-            b.x,
-            b.y,
-            !edge.label.is_empty(),
-            scheme,
-        )
-        .map_err(|_| Error {
-            offset: edge.offset,
-            message: format!("{}: unknown connector {}", edge_sentence(edge), edge.shape),
-        })?;
-        body.extend_from_slice(b"<path d=\"");
-        body.extend_from_slice(d.as_bytes());
-        body.extend_from_slice(b"\" style=\"");
-        body.extend_from_slice(style.as_bytes());
-        body.extend_from_slice(b"\"/>");
-        if !edge.label.is_empty() {
-            labels.push((lx, ly, edge.label.clone()));
+        for edge in &doc.edges {
+            let a = lookup.get(edge.from.as_str()).copied();
+            let b = lookup.get(edge.to.as_str()).copied();
+            let (Some(a), Some(b)) = (a, b) else {
+                let mut missing = Vec::new();
+                if a.is_none() {
+                    missing.push(edge.from.as_str());
+                }
+                if edge.to != edge.from && b.is_none() {
+                    missing.push(edge.to.as_str());
+                }
+                let nodes = if defined.is_empty() {
+                    "none".to_string()
+                } else {
+                    defined.join(" ")
+                };
+                return Err(Error {
+                    offset: edge.offset,
+                    message: format!(
+                        "{}: node {} is not defined; nodes are {nodes}",
+                        edge_sentence(edge),
+                        missing.join(" and ")
+                    ),
+                });
+            };
+            if a.x.max(b.x) < 0.0 || a.x.min(b.x) > width {
+                continue;
+            }
+            let (lx, ly) = write_arc_path(
+                paint,
+                &edge.shape,
+                a.x,
+                a.y,
+                b.x,
+                b.y,
+                !edge.label.is_empty(),
+                scheme,
+            )
+            .map_err(|_| Error {
+                offset: edge.offset,
+                message: format!("{}: unknown connector {}", edge_sentence(edge), edge.shape),
+            })?;
+            if !edge.label.is_empty() {
+                labels.push((lx, ly, edge.label.as_str()));
+            }
         }
     }
     for ev in events {
-        if show_node_label(&ev.name) && ev.x >= 0.0 && ev.x <= width {
-            label(body, ev.x, ev.y, &ev.name, doc.arc_font, scheme);
+        if show_node_label(ev.name) && ev.x >= 0.0 && ev.x <= width {
+            label(&mut paint.body, ev.x, ev.y, ev.name, doc.arc_font, scheme);
         }
     }
     for (x, y, text) in labels {
-        let half = text_width(&text, doc.arc_font) / 2.0 + 3.0;
+        let half = text_width(text, doc.arc_font) / 2.0 + 3.0;
         label(
-            body,
+            &mut paint.body,
             x.max(half).min((width - half).max(half)),
             y,
-            &text,
+            text,
             doc.arc_font,
             scheme,
         );
@@ -781,7 +893,19 @@ fn edge_sentence(edge: &Edge) -> String {
     text
 }
 
-fn arc_shape(
+enum ArcStyle {
+    Plain,
+    Arrow,
+    Both,
+    Tee,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SVG arc coordinates plus paint state"
+)]
+fn write_arc_path(
+    paint: &mut Paint,
     shape: &str,
     x1: f64,
     y1: f64,
@@ -789,209 +913,143 @@ fn arc_shape(
     y2: f64,
     labeled: bool,
     scheme: &Scheme,
-) -> Result<(String, String, f64, f64), ()> {
+) -> Result<(f64, f64), ()> {
     let dx = x2 - x1;
     let dy = y2 - y1;
     let mut lx = (x1 + x2) / 2.0;
     let ly = (y1 + y2) / 2.0;
-    let straight = line(x1, y1, x2, y2);
-    let blue = format!("fill:none;stroke:{};stroke-width:1", scheme.bracket);
-    let arrow = format!(
-        "marker-end:url(#arrowhead);stroke:{};stroke-width:1;fill:none",
-        scheme.bracket
-    );
-    let both = format!(
-        "marker-end:url(#arrowhead);marker-start:url(#arrowtail);stroke:{};stroke-width:1;fill:none",
-        scheme.bracket
-    );
-    let (d, style) = match shape {
-        "" | "-" => (straight, blue.to_string()),
-        "~" => (
-            curve(x1, y1, 0.7 * dx, 0.0, 0.3 * dx, dy, dx, dy),
-            blue.to_string(),
-        ),
-        "-~" => {
-            if labeled {
-                lx = x1 + dx * 0.75;
-            }
-            (
-                curve(x1, y1, 0.7 * dx, 0.0, dx, dy, dx, dy),
-                blue.to_string(),
-            )
-        }
-        "~-" => {
-            if labeled {
-                lx = x1 + dx * 0.25;
-            }
-            (
-                curve(x1, y1, 0.0, 0.0, 0.3 * dx, dy, dx, dy),
-                blue.to_string(),
-            )
-        }
-        "-|" => {
-            if labeled {
-                lx = x2;
-            }
-            (ortho(x1, y1, dx, 0.0, 0.0, dy), blue.to_string())
-        }
-        "|-" => {
-            if labeled {
-                lx = x1;
-            }
-            (ortho(x1, y1, 0.0, dy, dx, 0.0), blue.to_string())
-        }
-        "-|-" => (elbow(x1, y1, dx, dy), blue.to_string()),
-        "->" => (straight, arrow.to_string()),
-        "~>" => (
-            curve(x1, y1, 0.7 * dx, 0.0, 0.3 * dx, dy, dx, dy),
-            arrow.to_string(),
-        ),
-        "-~>" => {
-            if labeled {
-                lx = x1 + dx * 0.75;
-            }
-            (
-                curve(x1, y1, 0.7 * dx, 0.0, dx, dy, dx, dy),
-                arrow.to_string(),
-            )
-        }
-        "~->" => {
-            if labeled {
-                lx = x1 + dx * 0.25;
-            }
-            (
-                curve(x1, y1, 0.0, 0.0, 0.3 * dx, dy, dx, dy),
-                arrow.to_string(),
-            )
-        }
-        "-|>" => {
-            if labeled {
-                lx = x2;
-            }
-            (ortho(x1, y1, dx, 0.0, 0.0, dy), arrow.to_string())
-        }
-        "|->" => {
-            if labeled {
-                lx = x1;
-            }
-            (ortho(x1, y1, 0.0, dy, dx, 0.0), arrow.to_string())
-        }
-        "-|->" => (elbow(x1, y1, dx, dy), arrow.to_string()),
-        "<->" => (straight, both.to_string()),
-        "<~->" => {
-            if labeled {
-                lx = x1 + dx * 0.25;
-            }
-            (
-                curve(x1, y1, 0.0, 0.0, 0.3 * dx, dy, dx, dy),
-                both.to_string(),
-            )
-        }
-        "<|->" => {
-            if labeled {
-                lx = x1;
-            }
-            (ortho(x1, y1, 0.0, dy, dx, 0.0), both.to_string())
-        }
-        "<~>" => (
-            curve(x1, y1, 0.7 * dx, 0.0, 0.3 * dx, dy, dx, dy),
-            both.to_string(),
-        ),
-        "<-~>" => {
-            if labeled {
-                lx = x1 + dx * 0.75;
-            }
-            (
-                curve(x1, y1, 0.7 * dx, 0.0, dx, dy, dx, dy),
-                both.to_string(),
-            )
-        }
-        "<-|>" => {
-            if labeled {
-                lx = x2;
-            }
-            (ortho(x1, y1, dx, 0.0, 0.0, dy), both.to_string())
-        }
-        "<-|->" => (elbow(x1, y1, dx, dy), both.to_string()),
-        "+" => (
-            straight,
-            format!(
-                "marker-end:url(#tee);marker-start:url(#tee);fill:none;stroke:{};stroke-width:1",
-                scheme.bracket
-            ),
-        ),
+    let style = match shape {
+        "" | "-" | "~" | "-~" | "~-" | "-|" | "|-" | "-|-" => ArcStyle::Plain,
+        "->" | "~>" | "-~>" | "~->" | "-|>" | "|->" | "-|->" => ArcStyle::Arrow,
+        "<->" | "<~->" | "<|->" | "<~>" | "<-~>" | "<-|>" | "<-|->" => ArcStyle::Both,
+        "+" => ArcStyle::Tee,
         _ => return Err(()),
     };
-    Ok((d, style, lx, ly))
+    let body = &mut paint.body;
+    body.extend_from_slice(b"<path d=\"");
+    match shape {
+        "" | "-" | "->" | "<->" | "+" => write_line(body, x1, y1, x2, y2),
+        "~" | "~>" | "<~>" => write_curve(body, x1, y1, 0.7 * dx, 0.0, 0.3 * dx, dy, dx, dy),
+        "-~" | "-~>" | "<-~>" => {
+            if labeled {
+                lx = x1 + dx * 0.75;
+            }
+            write_curve(body, x1, y1, 0.7 * dx, 0.0, dx, dy, dx, dy);
+        }
+        "~-" | "~->" | "<~->" => {
+            if labeled {
+                lx = x1 + dx * 0.25;
+            }
+            write_curve(body, x1, y1, 0.0, 0.0, 0.3 * dx, dy, dx, dy);
+        }
+        "-|" | "-|>" | "<-|>" => {
+            if labeled {
+                lx = x2;
+            }
+            write_ortho(body, x1, y1, dx, 0.0, 0.0, dy);
+        }
+        "|-" | "|->" | "<|->" => {
+            if labeled {
+                lx = x1;
+            }
+            write_ortho(body, x1, y1, 0.0, dy, dx, 0.0);
+        }
+        "-|-" | "-|->" | "<-|->" => write_elbow(body, x1, y1, dx, dy),
+        _ => unreachable!(),
+    }
+    body.extend_from_slice(b"\" style=\"");
+    match style {
+        ArcStyle::Plain => {
+            body.extend_from_slice(b"fill:none;stroke:");
+            body.extend_from_slice(scheme.bracket.as_bytes());
+            body.extend_from_slice(b";stroke-width:1");
+        }
+        ArcStyle::Arrow => {
+            paint.push_url_ref(b"marker-end:url(#", b"arrowhead);stroke:");
+            paint.body.extend_from_slice(scheme.bracket.as_bytes());
+            paint.body.extend_from_slice(b";stroke-width:1;fill:none");
+        }
+        ArcStyle::Both => {
+            paint.push_url_ref(b"marker-end:url(#", b"arrowhead);");
+            paint.push_url_ref(b"marker-start:url(#", b"arrowtail);stroke:");
+            paint.body.extend_from_slice(scheme.bracket.as_bytes());
+            paint.body.extend_from_slice(b";stroke-width:1;fill:none");
+        }
+        ArcStyle::Tee => {
+            paint.push_url_ref(b"marker-end:url(#", b"tee);");
+            paint.push_url_ref(b"marker-start:url(#", b"tee);fill:none;stroke:");
+            paint.body.extend_from_slice(scheme.bracket.as_bytes());
+            paint.body.extend_from_slice(b";stroke-width:1");
+        }
+    }
+    paint.body.extend_from_slice(b"\"/>");
+    Ok((lx, ly))
 }
 
-fn append_num(s: &mut String, n: f64) {
-    let mut buf = Vec::new();
-    push_f64(&mut buf, n);
-    s.push_str(std::str::from_utf8(&buf).unwrap_or("0"));
-}
-
-fn line(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
-    let mut s = String::new();
-    s.push('M');
-    append_num(&mut s, x1);
-    s.push(',');
-    append_num(&mut s, y1);
-    s.push(' ');
-    append_num(&mut s, x2);
-    s.push(',');
-    append_num(&mut s, y2);
-    s
+fn write_line(body: &mut Vec<u8>, x1: f64, y1: f64, x2: f64, y2: f64) {
+    body.push(b'M');
+    push_f64(body, x1);
+    body.push(b',');
+    push_f64(body, y1);
+    body.push(b' ');
+    push_f64(body, x2);
+    body.push(b',');
+    push_f64(body, y2);
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "SVG cubic coordinates follow the path command order"
 )]
-fn curve(x: f64, y: f64, c1x: f64, c1y: f64, c2x: f64, c2y: f64, ex: f64, ey: f64) -> String {
-    let mut s = String::new();
-    s.push('M');
-    append_num(&mut s, x);
-    s.push(',');
-    append_num(&mut s, y);
-    s.push_str(" c ");
-    append_num(&mut s, c1x);
-    s.push(',');
-    append_num(&mut s, c1y);
-    s.push(' ');
-    append_num(&mut s, c2x);
-    s.push(',');
-    append_num(&mut s, c2y);
-    s.push(' ');
-    append_num(&mut s, ex);
-    s.push(',');
-    append_num(&mut s, ey);
-    s
+fn write_curve(
+    body: &mut Vec<u8>,
+    x: f64,
+    y: f64,
+    c1x: f64,
+    c1y: f64,
+    c2x: f64,
+    c2y: f64,
+    ex: f64,
+    ey: f64,
+) {
+    body.push(b'M');
+    push_f64(body, x);
+    body.push(b',');
+    push_f64(body, y);
+    body.extend_from_slice(b" c ");
+    push_f64(body, c1x);
+    body.push(b',');
+    push_f64(body, c1y);
+    body.push(b' ');
+    push_f64(body, c2x);
+    body.push(b',');
+    push_f64(body, c2y);
+    body.push(b' ');
+    push_f64(body, ex);
+    body.push(b',');
+    push_f64(body, ey);
 }
 
-fn ortho(x: f64, y: f64, dx1: f64, dy1: f64, dx2: f64, dy2: f64) -> String {
-    let mut s = String::new();
-    s.push('m');
-    append_num(&mut s, x);
-    s.push(',');
-    append_num(&mut s, y);
-    s.push(' ');
-    append_num(&mut s, dx1);
-    s.push(',');
-    append_num(&mut s, dy1);
-    s.push(' ');
-    append_num(&mut s, dx2);
-    s.push(',');
-    append_num(&mut s, dy2);
-    s
+fn write_ortho(body: &mut Vec<u8>, x: f64, y: f64, dx1: f64, dy1: f64, dx2: f64, dy2: f64) {
+    body.push(b'm');
+    push_f64(body, x);
+    body.push(b',');
+    push_f64(body, y);
+    body.push(b' ');
+    push_f64(body, dx1);
+    body.push(b',');
+    push_f64(body, dy1);
+    body.push(b' ');
+    push_f64(body, dx2);
+    body.push(b',');
+    push_f64(body, dy2);
 }
 
-fn elbow(x: f64, y: f64, dx: f64, dy: f64) -> String {
-    let mut s = ortho(x, y, dx / 2.0, 0.0, 0.0, dy);
-    s.push(' ');
-    append_num(&mut s, dx / 2.0);
-    s.push_str(",0");
-    s
+fn write_elbow(body: &mut Vec<u8>, x: f64, y: f64, dx: f64, dy: f64) {
+    write_ortho(body, x, y, dx / 2.0, 0.0, 0.0, dy);
+    body.push(b' ');
+    push_f64(body, dx / 2.0);
+    body.extend_from_slice(b",0");
 }
 
 fn label(body: &mut Vec<u8>, x: f64, y: f64, text: &str, font: f64, scheme: &Scheme) {

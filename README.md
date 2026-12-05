@@ -1,8 +1,6 @@
 # The Great Wave
 
-<img src="assets/icon/tgw.svg" width="88" height="88" align="right" alt="The Great Wave icon">
-
-`tgw` turns a text file into a compact SVG. One binary draws four pictures. The rendering library has no dependencies.
+`tgw` turns a text file into a compact SVG. One zero-dependency pure Rust binary draws four pictures, runs on desktop and Raspberry Pi alike, and builds without any external crates or system libraries.
 
 | First directive | Picture | SVG root class | Example |
 | --- | --- | --- | --- |
@@ -19,41 +17,35 @@ Use timing diagrams to explain signal relationships, ASM charts to describe cont
 - [Quick start](#quick-start)
 - [Input format](#input-format) and [writing a file](#writing-a-file)
 - [Render](#render), [command-line reference](#command-line-reference), and [convert](#convert)
-- [Watch and view](#watch-and-view)
 - Language reference: [timing diagrams](#timing-diagrams), [ASM charts](#asm-charts), [HLS schedules](#hls-schedules), and [gate netlists](#gate-netlists)
 - [Example cookbook](#example-cookbook)
-- [Picture](#picture) and [library integration](#library)
+- [Picture](#picture), [performance](#performance), and [library integration](#library)
 - [Builds](#builds), [platforms](#platforms), and [troubleshooting](#troubleshooting)
-- [Icon](#icon), [checks](#checks), and [license](#license)
+- [Checks](#checks) and [license](#license)
 
 ## Download and run
 
-Download the matching archive from [GitHub Releases](https://github.com/eaSyMaxSU/TheGreatWave/releases/latest). Every download contains the **combined renderer, viewer, and watcher**; no Rust installation or source checkout is needed. Extract it and run `tgw` from a terminal, or copy the executable to a directory on your `PATH`. Examples, this README, and the license are included.
+Download the matching archive from [GitHub Releases](https://github.com/eaSyMaxSU/TheGreatWave/releases/latest). Every download contains a standalone `tgw` executable; no Rust installation, GUI libraries, or source checkout is needed. Extract it and run `tgw` from a terminal, or copy the executable to a directory on your `PATH`. Examples, this README, and the license are included.
 
 | Platform | Archive suffix | Requirements |
 | --- | --- | --- |
 | macOS Apple Silicon (ARM64) | `aarch64-apple-darwin.tar.gz` | macOS 15 or newer |
-| Arch Linux x86_64 | `x86_64-unknown-linux-gnu.tar.gz` | System libraries below; X11 or Wayland and a Vulkan driver for the viewer |
+| Linux x86_64 | `x86_64-unknown-linux-gnu.tar.gz` | glibc 2.35 or newer |
+| Raspberry Pi / Linux ARM64 (64-bit) | `aarch64-unknown-linux-musl.tar.gz` | Static binary; runs on Raspberry Pi 3/4/5/Zero 2 W (64-bit) and any ARM64 Linux |
+| Raspberry Pi / Linux ARMv7 (32-bit) | `armv7-unknown-linux-musleabihf.tar.gz` | Static binary; runs on Raspberry Pi 2/3/4/Zero 2 W (32-bit hard-float) and ARMv7 Linux |
 | Windows x86_64 | `x86_64-pc-windows-msvc.zip` | Windows 10 or newer; the C runtime is statically linked |
 
-From the extracted directory, on macOS or Linux:
+From the extracted directory, on macOS, Linux, or Raspberry Pi:
 
 ```sh
-./tgw examples/transfer.tgw -o transfer.svg          # render once
-./tgw examples/transfer.tgw --view                   # view, refreshing on edits
-./tgw examples/transfer.tgw -o transfer.svg --watch  # refresh the file on edits
+./tgw examples/transfer.tgw -o transfer.svg
+./tgw examples/asm.tgw -o asm.svg
+./tgw examples/hls.tgw -o hls.svg
+./tgw examples/gtl.tgw -o gtl.svg
+./tgw examples/transfer.tgw --convert
 ```
 
-On Windows PowerShell, replace `./tgw` with `.\tgw.exe`. To update both the window and an SVG file, use `--view -o transfer.svg`. `--view` already watches the input; there is no need to add `--watch`. The executable does not need the bundled examples or documentation beside it.
-
-On Arch Linux, install the shared runtime libraries if they are not already present:
-
-```sh
-sudo pacman -S --needed glibc gcc-libs fontconfig freetype2 libxkbcommon \
-  libxkbcommon-x11 wayland libxcb libx11 openssl vulkan-icd-loader
-```
-
-The viewer also needs a Vulkan driver for your GPU, such as `vulkan-intel`, `vulkan-radeon`, or `nvidia-utils`. These are system dependencies, not extra tgw files. The Linux release is built on Ubuntu 22.04 (glibc 2.35 baseline) and is intended to work on current Arch Linux. For an optional Wayland launcher/icon, put `tgw` on `PATH`, install the bundled `tgw.desktop` into `~/.local/share/applications/`, and `tgw.svg` into `~/.local/share/icons/hicolor/scalable/apps/`.
+On Windows PowerShell, replace `./tgw` with `.\tgw.exe`. The executable does not need the bundled examples or documentation beside it.
 
 Releases include `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256 ARCHIVE` on macOS, or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows (compare the result with `SHA256SUMS`). Downloads are **unsigned**, and the macOS binary is not notarized. macOS may require approval in System Settings → Privacy & Security after the first launch. If a trusted, checksum-verified download remains quarantined, remove quarantine only from that executable with `xattr -d com.apple.quarantine ./tgw`. Windows may show SmartScreen; approve only the verified file, without disabling system-wide protection.
 
@@ -78,24 +70,16 @@ Render it, then open `handshake.svg` in a browser or image viewer:
 tgw handshake.tgw -o handshake.svg
 ```
 
-For an editing session, keep the native viewer and the exported SVG up to date together:
-
-```sh
-tgw handshake.tgw --view -o handshake.svg
-```
-
-Edit and save `handshake.tgw` in your usual editor. The viewer reloads automatically; if a save contains a syntax error, it keeps the last good picture until the next valid save. On a machine without a desktop, use `--watch -o handshake.svg` instead of `--view`.
-
-To build a renderer without GUI or watcher dependencies from source:
+To build from source on desktop or directly on a Raspberry Pi (zero external dependencies):
 
 ```sh
 git clone https://github.com/eaSyMaxSU/TheGreatWave.git
 cd TheGreatWave
-cargo build --locked --release --no-default-features
+cargo build --locked --release
 ./target/release/tgw examples/transfer.tgw -o transfer.svg
 ```
 
-Install [Rust through rustup](https://rustup.rs/) first; the checkout selects the compiler pinned in `rust-toolchain.toml`. See [builds](#builds) for watcher and viewer builds. Commands below assume `tgw` is on `PATH`; use `./tgw`, `.\tgw.exe`, or `./target/release/tgw` as appropriate for your installation.
+Install [Rust through rustup](https://rustup.rs/) first; the checkout selects the compiler pinned in `rust-toolchain.toml`. Commands below assume `tgw` is on `PATH`; use `./tgw`, `.\tgw.exe`, or `./target/release/tgw` as appropriate for your installation.
 
 ## Input format
 
@@ -145,12 +129,10 @@ A render refuses to replace the diagram with the SVG. The same path, a symlink, 
 | --- | --- |
 | `INPUT` | One `.tgw` input file; omit it or use `-` for stdin. |
 | `-i PATH`, `--input PATH` | Alternative to positional `INPUT`; do not supply both. |
-| `-o PATH`, `--output PATH` | Write to a file; omit it or use `-` for stdout in one-off mode. |
+| `-o PATH`, `--output PATH` | Write to a file; omit it or use `-` for stdout. |
 | `--convert` | Write canonical `.tgw` text instead of SVG. |
 | `-t N`, `--indent N` | SVG indentation in spaces, from 0 to 255; 0 is compact. |
-| `-w`, `--watch` | Watch a real input file and refresh the file selected by `-o`. Requires the `watch` feature. |
-| `--view` | Open the live viewer; `-o` is optional. Requires the `view` feature. |
-| `-h`, `--help` | Print usage and build-specific feature information. |
+| `-h`, `--help` | Print usage and language summary. |
 | `-v`, `--version` | Print the package version. |
 | `--` | End option parsing, for example `tgw -- -diagram.tgw`. |
 
@@ -180,7 +162,7 @@ done
 ./target/release/tgw examples/gtl.tgw --convert
 ```
 
-`--convert` reprints a timing diagram starting with `@wvf` and aligned columns, an ASM chart at a 2-space indent, an HLS schedule with every cycle header filled in, and a gate netlist as `@gtl` followed by one gate per line. Supported data is kept. A `#` comment stays with the construct it precedes, including an end-of-line note. `--convert` cannot be combined with `--watch` or `--view`.
+`--convert` reprints a timing diagram starting with `@wvf` and aligned columns, an ASM chart at a 2-space indent, an HLS schedule with every cycle header filled in, and a gate netlist as `@gtl` followed by one gate per line. Supported data is kept. A `#` comment stays with the construct it precedes, including an end-of-line note.
 
 To review a formatted version without modifying the original:
 
@@ -191,33 +173,6 @@ tgw handshake.formatted.tgw -o handshake.formatted.svg
 ```
 
 Conversion is formatting, not translation between diagram types or import from WaveDrom JSON. Do not use `tgw handshake.tgw --convert > handshake.tgw`: the shell truncates the input before tgw can read it. Write to a separate file, review it, and then replace the source if desired.
-
-## Watch and view
-
-```sh
-./target/release/tgw examples/transfer.tgw -o transfer.svg --view   # window and file
-./target/release/tgw examples/transfer.tgw --view                   # window only
-./target/release/tgw examples/transfer.tgw -o transfer.svg --watch  # file only
-./target/release/tgw examples/asm.tgw --view                        # chart, same window
-./target/release/tgw examples/hls.tgw --view                        # schedule, same window
-./target/release/tgw examples/gtl.tgw --view                        # netlist, same window
-```
-
-`--view` opens a window. `--watch` does not. Both keep running, and every save of the input refreshes the picture. With `-o`, the file is refreshed too.
-
-Live mode needs a real input file. `--watch` also needs `-o`. A directory is rejected, and the output directory must already exist.
-
-The output is the same bytes as a one-off render with the same `--indent`. An unchanged save does not rewrite it. A new picture is published by renaming a temporary file into place. When a rename is refused, as when Windows is holding the file open, the picture is written in place. Editors that save by renaming a sibling are followed. The file is also polled five times a second, so a save is still seen on a network drive. On Windows the poll compares names without regard to case, and uses the file index so a replaced file is seen even when the size and timestamp do not change.
-
-A syntax error, a missing file, or a write that fails leaves the last good picture in place. A diagram error is reported as `path:line:col: message`. A write error is the operating-system error. The window shows it in the status bar; `--watch` prints it on stderr. A failed write is tried again at the next poll. Ctrl-W or Ctrl-Q closes the window (Command on macOS). `--watch` stops on Ctrl-C.
-
-In the window, signal names stay fixed. The title, tick numbers, and waveforms scroll together. An `@asm` chart, an `@hls` schedule, or a `@gtl` netlist is the same window with no name column: the whole picture scrolls, and both bars appear when it does not fit. When that picture fits, it is scaled by a whole number so each SVG pixel stays a whole device pixel. When it does not fit, the scale stays 1 and both scrollbars appear.
-
-Use the wheel or trackpad, and hold Shift to scroll sideways. Drag a scrollbar thumb, or click the track to move by most of the view. Bars appear only when the diagram overflows. A diagram that fits is enlarged until it fills the window, with the same small padding on every edge. A short diagram opens in a window snug to the drawing. A later resize is kept, and the extra room becomes padding. A waveform wider than the window scrolls horizontally. A taller diagram scrolls vertically. A tick label that would be cut in half is left out until it fits. `@bounds` still decides which cycles are drawn.
-
-The window follows the system appearance. Default light is the palette written into the SVG. Default dark draws the same diagram in a dark palette. Ctrl-Shift-L (Command-Shift-L on macOS) switches between them and keeps the choice. The saved file stays on the light palette.
-
-The saved SVG stays compact: a long clock is one pattern, and an unknown value is a small hatch pattern. The window paints only the visible slice. It repeats a clock or the grid as strokes. An unknown hatch is a set of continuous slashes, carried through a bus transition, so the marks meet from one side to the other. A bus fill overlaps the edge it shares with that transition, covering the page along the seam.
 
 ## Timing diagrams
 
@@ -597,19 +552,52 @@ Bus transitions cross at the same point, and a label is centered on the visible 
 
 A long clock is one shared pattern. A long hold is one stroke. `@bounds` drops geometry outside the window, including annotations, instead of emitting it and hiding it. `render_into` reuses the caller's buffer. Text is measured against a conservative sans-serif, so a label's exact width can differ slightly by platform.
 
-ASM boxes, HLS cards, and every pill sit on a pixel grid. Text plus padding is snapped outward to 4px. A border is a filled rounded rectangle with its fill inset by 1px, so a 1px edge stays on whole pixels. HLS cycle rules are 1px filled rectangles. A wire in a chart, a schedule, or a netlist is a 2px stroke centred on whole-pixel coordinates, so each straight run covers exactly two pixel rows or columns at any whole-number scale; only its rounded corners, gate outlines, diamonds, bubbles, dots, and text are antialiased. Both palettes have a dark twin for the window. The root transform is `translate(8,8)`.
+ASM boxes, HLS cards, and every pill sit on a pixel grid. Text plus padding is snapped outward to 4px. A border is a filled rounded rectangle with its fill inset by 1px, so a 1px edge stays on whole pixels. HLS cycle rules are 1px filled rectangles. A wire in a chart, a schedule, or a netlist is a 2px stroke centred on whole-pixel coordinates, so each straight run covers exactly two pixel rows or columns at any whole-number scale; only its rounded corners, gate outlines, diamonds, bubbles, dots, and text are antialiased. Both palettes include a `scheme::DARK` counterpart for dark-mode SVG exports. The root transform is `translate(8,8)`.
+
+## Performance
+
+`tgw` is designed for high throughput, low memory overhead, and small binary size so it runs smoothly on constrained hardware such as a Raspberry Pi as well as in CI pipelines and documentation generators.
+
+Measured on x86_64 Linux (`rustc 1.98.0`, `--release`, zero external dependencies, LTO enabled):
+
+- **Release binary size:** ~902 KB stripped (single self-contained executable).
+- **Peak RSS memory:** ~9.1 MB for typical diagrams (`examples/transfer.tgw`), ~11.0 MB even when emitting a 3.8 MB / 10,000-cycle bus SVG.
+- **CLI end-to-end latency** (including process startup and file I/O): ~0.53 ms for `examples/transfer.tgw`, ~5.35 ms for a 10,000-cycle bus (3.8 MB SVG).
+
+`cargo run --locked --release --example long_wave` (warmed output buffer, 200 samples, median):
+
+| Workload | SVG size | One-shot | Retained `Diagram` | Speedup vs. v0.2 |
+| --- | ---: | ---: | ---: | ---: |
+| `clock 10,000 cycles` | 2,075 B | 7.3 µs | 0.5 µs | 2.6× / 2.8× |
+| `held 10,000 cycles` | 1,652 B | 7.2 µs | 0.4 µs | 2.6× / 2.8× |
+| `bus 1,000 values` | 359,042 B | 95.5 µs | 82.7 µs | 2.7× / 2.9× |
+| `bus 10,000 values, 20 visible` | 7,891 B | 69.1 µs | 1.7 µs | 1.2× / 4.9× |
+| `ASM` example | 5,830 B | 6.2 µs | 1.6 µs | 1.8× / 3.8× |
+| `HLS` example | 12,791 B | 6.8 µs | 3.0 µs | 1.9× / 2.3× |
+| `gate netlist` example | 4,318 B | 3.7 µs | 0.8 µs | 1.7× / 3.4× |
+
+Stress workloads (one-shot / retained medians, zero external dependencies):
+
+| Workload | SVG size | Latency | Speedup vs. v0.2 | Throughput |
+| --- | ---: | ---: | ---: | ---: |
+| Wave: 100,000-cycle clock | 2,085 B | 66.6 µs | 2.7× | ~15,000 /s |
+| Wave: 10,000-cycle bus | 3,807,551 B | 1.13 ms | 2.7× | ~887 /s (~3.4 GB/s SVG) |
+| Wave: 32 lanes × 500 cycles | 2,520,595 B | 910 µs | 2.5× | ~1,100 /s (~2.8 GB/s SVG) |
+| ASM: 128 states with branches | 424,762 B | 385 µs / 136 µs | 2.0× / 3.6× | 2,596 / 7,355 /s |
+| HLS: 40 cycles × 6 ops (240 ops) | 711,027 B | 518 µs / 190 µs | 2.9× / 2.7× | 1,930 / 5,275 /s |
+| GTL: 240-gate DAG | 313,616 B | 650 µs / 86 µs | 3.9× / 3.1× | 1,539 / 11,678 /s |
+
+Reproduce local timing and SVG size numbers with:
 
 ```sh
-cargo run --release --example long_wave
+cargo run --locked --release --example long_wave
 ```
-
-That example reports median and p95 render times and SVG sizes for long signals.
 
 ## Library
 
 Use the Rust library for in-process SVG rendering, or the [CLI from another language or an AI agent](#use-from-other-languages-and-ai-agents). Both use the same parser, layout, and SVG writers for all four diagram types; callers supply the description, not coordinates or wire routes.
 
-The library provides one-shot rendering, a reusable `Diagram`, an optional `live::Watcher`, and an optional native `view::run` entry point. The CLI uses these same implementations. Parsed models, layout geometry, and drawing primitives stay private so applications do not depend on routing internals. There is no public graph-builder, Python binding, JavaScript binding, or JSON protocol.
+The library provides one-shot rendering and a reusable `Diagram`. The CLI uses these same implementations. Parsed models, layout geometry, and drawing primitives stay private so applications do not depend on routing internals. There is no public graph-builder, Python binding, JavaScript binding, or JSON protocol.
 
 ```rust
 let svg = tgw::render("@wvf\nclk: P...\ndata: x3.4 => ready done")?;
@@ -630,22 +618,18 @@ let editable = tgw::to_tgw("clk: p...")?;
 
 `render`, `render_into`, and `to_tgw` accept all four pictures. `render_opts` indents the SVG. `render_themed` takes `scheme::LIGHT` or `scheme::DARK`. `render` and `render_opts` always write `scheme::LIGHT`, which is also the palette of a saved file. On error the output buffer is cleared. Invalid paths, excessive nesting, non-finite timing, and out-of-range geometry return `Error` with a byte offset and a message.
 
-A program that only renders can depend on the library with `default-features = false`.
-
 ### Add the library to a Rust application
 
 The package is not published to crates.io (`publish = false`). Use a Git dependency, or a path dependency when the repository is checked out beside your application:
 
 ```toml
 [dependencies]
-tgw = { git = "https://github.com/eaSyMaxSU/TheGreatWave", default-features = false }
+tgw = { git = "https://github.com/eaSyMaxSU/TheGreatWave" }
 # Local alternative (use this instead of the Git dependency):
-# tgw = { path = "../TheGreatWave", default-features = false }
+# tgw = { path = "../TheGreatWave" }
 ```
 
-For reproducible builds, commit your application's `Cargo.lock`; a Git dependency can also be pinned with `rev` to a chosen commit. The rendering library uses no third-party dependencies with default features disabled.
-
-Keep `default-features = false` on rendering dependencies: the package defaults include the native viewer and its platform dependencies. The repository's `rust-toolchain.toml` selects a compiler for this checkout, not for downstream applications; use a compatible Rust toolchain in your application too.
+For reproducible builds, commit your application's `Cargo.lock`; a Git dependency can also be pinned with `rev` or `tag` (for example `tag = "v0.3.0"`). The crate has zero external dependencies. The repository's `rust-toolchain.toml` selects a compiler for this checkout, not for downstream applications; use a compatible Rust toolchain in your application too.
 
 This complete program reads a source file, writes an SVG, and writes a separately named canonical source file:
 
@@ -701,7 +685,7 @@ fn main() -> Result<(), tgw::Error> {
 }
 ```
 
-The CLI saves light SVGs even when the viewer is dark. Use `render_themed` in an application when you need a dark SVG export.
+The CLI writes light SVGs. Use `render_themed` in an application when you need a dark SVG export.
 
 ### Parse once and reuse layout
 
@@ -721,61 +705,6 @@ fn main() -> Result<(), tgw::Error> {
 ```
 
 Create a new `Diagram` when source changes. Parsing does not validate every timing geometry constraint; check the render result too. Both parse and render errors use byte offsets into the original source, including a leading UTF-8 BOM. A failed render clears the output buffer.
-
-### Watch from a Rust application
-
-Enable the watcher without GUI dependencies:
-
-```toml
-[dependencies]
-tgw = { git = "https://github.com/eaSyMaxSU/TheGreatWave", default-features = false, features = ["watch"] }
-```
-
-`Job::new(input, output, indent)` validates paths and prevents exporting over the input. Use `None` for the output to receive SVGs without writing a file. `Watcher::next_update(timeout)` returns the initial load immediately, then waits for changes. It follows rename saves, falls back to polling, and retries failed exports. Unchanged source reuses its parsed diagram and SVG; indentation formats that SVG instead of rendering again.
-
-This example exits after 30 seconds without an update. A host can instead loop with a shorter timeout and check its own cancellation flag between calls:
-
-```rust
-use std::time::Duration;
-use tgw::live::{Job, Loaded, Watcher};
-
-fn main() -> Result<(), String> {
-    let job = Job::new("handshake.tgw".into(), Some("handshake.svg".into()), 2)?;
-    let mut watcher = Watcher::new(job);
-    while let Some(update) = watcher.next_update(Duration::from_secs(30)) {
-        match update {
-            Loaded::Text { rendered: Ok(snapshot), written, .. } => {
-                println!("{} SVG bytes", snapshot.svg.len());
-                // Retain this Arc<Snapshot> if your UI needs the last good picture.
-                if let Some(Err(error)) = written {
-                    eprintln!("{error}");
-                }
-            }
-            Loaded::Text { rendered: Err(error), .. } => eprintln!("{error}"),
-            Loaded::Unreadable(error) => eprintln!("{error}"),
-        }
-    }
-    drop(watcher); // Releases the OS watch and joins its notification thread.
-    Ok(())
-}
-```
-
-A successful `Snapshot` contains `source`, compact light `svg`, and the reusable `diagram`. Invalid or missing input does not overwrite the exported file. The application owns the last good snapshot and decides how to display errors. `written` separately reports export success, no change, or an I/O error. The watcher API does not log or terminate the process.
-
-Calls are blocking: the timeout bounds waiting for an update, not reading a file that is still being saved, rendering, or exporting it. Use a worker thread in GUI and async applications. Dropping the watcher stops notifications; no detached watch thread remains alive.
-
-### Open the native viewer from Rust
-
-Enable `features = ["view"]` on the dependency (`view` includes `watch`) and install the [platform dependencies](#platforms). GPUI Kit selects GPUI Fast through its `gpui-fast` feature; no workspace-level dependency patches are needed.
-
-```rust
-fn main() -> Result<(), String> {
-    let job = tgw::live::Job::new("handshake.tgw".into(), None, 0)?;
-    tgw::view::run(job)
-}
-```
-
-Call `view::run` once on the main thread. It owns the native application event loop; it is not a widget for an already-running GUI application. It returns launch errors instead of calling `process::exit`. The window retains the last good diagram through invalid edits and reuses its layout when switching palettes. To export alongside viewing, pass an output path to `Job::new`. For a custom UI, use `Diagram` or `live::Watcher` and display their SVG output yourself.
 
 ### Handle diagnostics
 
@@ -820,9 +749,8 @@ For agent tool calls:
 1. Choose `@wvf`, `@asm`, `@hls`, or `@gtl` and generate only that diagram's source. Use the language sections above for syntax and limits; do not invent layout directives.
 2. Render once. Treat exit status 1 as a failed render, and use stderr to correct the source before retrying. Do not treat partial or empty stdout as a successful SVG.
 3. Optionally use `--convert` to save canonical source alongside the SVG. Conversion is not a replacement for rendering: some timing geometry is validated during rendering.
-4. For an interactive editing session, use `--watch -o PATH` or `--view` with a real source file. These are long-running processes; the host owns their lifetime.
 
-Rendering and formatting APIs do no file I/O and do not start a watcher, window, or background thread. They are synchronous, so move large renders off an application's UI or async executor thread. Services accepting generated or untrusted input should impose input-size, concurrency, and execution limits; the diagram-specific caps are not a general resource budget. Use the built-in palettes unless custom paint values come from trusted application code.
+Rendering and formatting APIs do no file I/O and start no background threads. They are synchronous, so move large renders off an application's UI or async executor thread. Services accepting generated or untrusted input should impose input-size, concurrency, and execution limits; the diagram-specific caps are not a general resource budget. Use the built-in palettes unless custom paint values come from trusted application code.
 
 ### Performance and maintenance
 
@@ -831,41 +759,37 @@ Use `Diagram` to reuse parsing and layout, retain the output buffer to reuse its
 Long repeated clocks and held levels have compact output, and `@bounds` limits visible timing geometry. Cropping does not make reading and parsing the input free. Measure both runtime and SVG size with the existing benchmark:
 
 ```sh
-cargo run --locked --release --no-default-features --example long_wave
+cargo run --locked --release --example long_wave
 ```
 
-This benchmark compares one-shot rendering with warmed retained layouts for timing, ASM, HLS, and gate diagrams. It does not measure watcher save-to-output latency or viewer frame times. When changing shared rendering code, run the renderer-only, watcher, and default-feature checks in [Checks](#checks). Preserve the same SVG behavior across CLI and library callers, and use the layout/pixel tests plus browser inspection for readability; performance measurements alone cannot detect crossed wires or clipped labels.
+This benchmark compares one-shot rendering with warmed retained layouts for timing, ASM, HLS, and gate diagrams. When changing shared rendering code, run the checks in [Checks](#checks). Preserve the same SVG behavior across CLI and library callers, and use the fixture tests plus browser inspection for readability; performance measurements alone cannot detect crossed wires or clipped labels.
 
 ## Builds
 
-| Command | What you get |
-| --- | --- |
-| `cargo build --release` | Renderer, `--watch`, and `--view` |
-| `cargo build --release --no-default-features --features watch` | Renderer and `--watch`, no GUI libraries |
-| `cargo build --release --no-default-features` | Renderer only, no dependencies |
+`tgw` is a pure Rust crate with zero external dependencies and no optional feature flags.
 
-`tgw --help` says when a flag is missing from the build. The window uses [GPUI Fast](https://github.com/longbridge/gpui-fast) through GPUI Kit 0.8.1's `gpui-fast` feature, with GPUI Fast 0.1.12 resolved in `Cargo.lock`. When upgrading Kit, regenerate `Cargo.lock` and verify the viewer with the selected backend. `rust-toolchain.toml` pins the compiler.
+```sh
+cargo build --locked --release
+```
 
-The release workflow builds and tests all three native targets with default features and `--locked`. Run the **Release** workflow with a new tag such as `v0.1.0`, or push a `v*` tag; the tag must match the package version in `Cargo.toml`. Only after all targets pass does it publish the archives and checksums to GitHub Releases. A manual run creates its tag at the tested commit when publishing. Desktop-only viewer tests remain opt-in; the automated release tests exercise rendering and file watching, and the packager smoke-tests the copied executable outside the source tree.
+`rust-toolchain.toml` pins the compiler.
+
+The release workflow builds, tests, and packages five targets with `--locked`:
+
+- `x86_64-unknown-linux-gnu` (Linux x86_64)
+- `aarch64-unknown-linux-musl` (Raspberry Pi / Linux ARM64, statically linked, tested under QEMU)
+- `armv7-unknown-linux-musleabihf` (Raspberry Pi / Linux ARMv7 hard-float, statically linked, tested under QEMU)
+- `aarch64-apple-darwin` (macOS Apple Silicon)
+- `x86_64-pc-windows-msvc` (Windows x86_64, statically linked C runtime)
+
+Run the **Release** workflow with a new tag such as `v0.3.0`, or push a `v*` tag; the tag must match the package version in `Cargo.toml`. Only after all targets pass does it publish the archives and `SHA256SUMS` to GitHub Releases. The packager smoke-tests the copied executable outside the source tree.
 
 ## Platforms
 
-- **macOS.** The Dock shows the tgw icon while a window is open.
-- **Windows.** The icon is embedded in `tgw.exe` for Explorer, the taskbar, and the title bar. That needs the Visual Studio resource compiler, or `windres` for the GNU toolchain. Without one, the build warns and continues. CRLF sources render the same picture as LF. A sharing or lock violation while an editor is still saving is treated as transient, and the next poll reads the finished file.
-- **Linux.** The window runs on Wayland or X11. With neither `WAYLAND_DISPLAY` nor `DISPLAY` set, `--view` exits and names `--watch` as the alternative. Building the window needs:
-
-```sh
-sudo apt install pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-  libxcb1-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev
-```
-
-X11 takes the icon from the binary. Wayland looks up the desktop entry:
-
-```sh
-cargo install --path .
-install -Dm644 assets/linux/tgw.desktop ~/.local/share/applications/tgw.desktop
-install -Dm644 assets/icon/tgw.svg ~/.local/share/icons/hicolor/scalable/apps/tgw.svg
-```
+- **Raspberry Pi (64-bit & 32-bit Linux).** Prebuilt static musl binaries (`aarch64-unknown-linux-musl` for Pi 3/4/5/Zero 2 W on 64-bit OS, and `armv7-unknown-linux-musleabihf` for Pi 2/3/4/Zero 2 W on 32-bit Raspberry Pi OS) have zero shared library dependencies and work across Raspberry Pi OS Bullseye/Bookworm/Trixie, Ubuntu, Alpine, Arch Linux ARM, and DietPi. Building natively on a Pi with `cargo build --release` requires only Rust and minimal RAM.
+- **Linux x86_64.** The release binary is built on Ubuntu 22.04 (glibc 2.35 baseline) with no GUI or external system library dependencies.
+- **macOS.** Native Apple Silicon (`aarch64-apple-darwin`) binary, macOS 15 or newer.
+- **Windows.** Native x86_64 (`x86_64-pc-windows-msvc`) binary with the C runtime statically linked. CRLF sources render the same picture as LF.
 
 ## Troubleshooting
 
@@ -873,46 +797,26 @@ install -Dm644 assets/icon/tgw.svg ~/.local/share/icons/hicolor/scalable/apps/tg
 | --- | --- |
 | `tgw` is not found | Put the executable on `PATH`, or use its explicit path (`./tgw` on Unix, `.\tgw.exe` in PowerShell). |
 | The command waits without producing output | With no input file, tgw reads stdin until EOF. Supply a file or pipe input to it. |
-| `--view` or `--watch` is unavailable | Check `tgw --help`; renderer-only builds omit both, and watcher-only builds omit the window. Rebuild with the appropriate features or use the combined release binary. |
-| The viewer cannot open on Linux | Check for a working X11 or Wayland session, required shared libraries, and a Vulkan driver. On a headless server, render once or use `--watch`. |
-| A save leaves the old picture visible | Read the viewer status bar or watcher stderr. Invalid input, a missing source, or a failed output write keeps the last good picture. Fix the problem and save again. |
-| Writing the SVG fails | Create the output directory first and check permissions. A one-off output must not refer to the source diagram itself. |
+| Writing the SVG fails | Create the output directory first and check permissions. The output path must not refer to the source diagram itself. |
 | A `#` unexpectedly removes part of a label | Quote text containing `#`. Use `#` for comments, not `//`. |
 | An ASM decision is rejected | Include exactly one `0` and one `1` exit at the same indent, one level below the decision. |
 | An HLS result is not ready | A result from cycle `C` with latency `N` can first be read in cycle `C + N`, never in the cycle that starts its producer. |
 | A netlist reports a forward reference | Put each producer before its consumers; loops and self-references are rejected. Check mux input order too. |
 
-When reporting a problem, include `tgw --version`, your OS, the build features if building from source, the exact command, the complete diagnostic, and the smallest `.tgw` file that reproduces it. For a viewer-only problem, note whether a one-off SVG render succeeds.
-
-## Icon
-
-`assets/icon/tgw.svg` is the master: a square pulse that becomes Hokusai's wave. The Dock PNG and the Windows ICO are generated from it.
-
-```sh
-cargo run --example icon
-```
+When reporting a problem, include `tgw --version`, your OS/architecture, the exact command, the complete diagnostic, and the smallest `.tgw` file that reproduces it.
 
 ## Checks
 
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --all-targets --no-default-features --features watch -- -D warnings
-cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo test --locked
-cargo test --locked --no-default-features
-cargo test --locked --no-default-features --features watch
-cargo test --locked --no-default-features --release
-cargo test --locked --test watch -- --ignored   # opens a window
+cargo test --locked --release
 cargo doc --locked --no-deps
 cargo build --locked --release
 ```
 
-On headless Linux with Xvfb and a Vulkan software driver installed, run the native-window tests with `xvfb-run -a cargo test --locked --test watch -- --ignored --test-threads=1`. Orb setup installs the required virtual-display tools.
-
-The three Clippy lines, and the matching tests, are the default build, the headless watcher, and the renderer alone. The renderer is also tested in release. The default `cargo test --locked` includes the 1:1 screenshot checks for ASM charts, HLS schedules, and gate netlists.
-
-`tests/fixtures` holds diagrams and their SVG snapshots. The original eight timing diagrams must render the same picture under CRLF. Further snapshots cover the wave alphabet, fractional ticks, period and phase, markup, Unicode, a cropped bus, SVG paths, an empty diagram, and nested groups. `tests/fixtures/asm/`, `tests/fixtures/hls/`, and `tests/fixtures/gtl/` hold one edge case per file, plus `tests/fixtures/asm.tgw`, `tests/fixtures/hls.tgw`, and `tests/fixtures/gtl.tgw`. `tests/watch.rs` drives the real binary through in-place saves, a broken save, deletion, and a rename, then through every edge-case picture, including the chart, the schedule, and the netlist, for `--watch` and, when ignored tests run, for `--view`. The window tests also slice and raster those pictures the way the viewer does.
+`tests/fixtures` holds diagrams and their SVG snapshots. The original eight timing diagrams must render the same picture under CRLF. Further snapshots cover the wave alphabet, fractional ticks, period and phase, markup, Unicode, a cropped bus, SVG paths, an empty diagram, and nested groups. `tests/fixtures/asm/`, `tests/fixtures/hls/`, and `tests/fixtures/gtl/` hold one edge case per file, plus `tests/fixtures/asm.tgw`, `tests/fixtures/hls.tgw`, and `tests/fixtures/gtl.tgw`.
 
 ```sh
 UPDATE_SNAPSHOTS=1 cargo test --test render snapshots

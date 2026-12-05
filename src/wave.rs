@@ -80,9 +80,30 @@ pub(crate) fn compile_window(
     {
         return Err(too_long());
     }
+    // Keep the partially visible first brick; the writer translates and clips it.
+    let skip = phase_bricks.max(0.0).floor() as i64;
+    let vis_end = if width_bricks >= TOO_BIG {
+        i64::MAX
+    } else {
+        skip.saturating_add(width_bricks.ceil() as i64)
+            .saturating_add(2)
+    };
+    let left = phase_bricks * XS as f64;
+    let right = left + width_bricks * XS as f64;
     let mut b = Builder {
         pats: Vec::new(),
         len: 0,
+        skip,
+        vis_end,
+        markers: MarkerTracker {
+            unseen: 0,
+            marks: Vec::new(),
+            widths: Vec::new(),
+            skip,
+            left,
+            right,
+            pending: None,
+        },
     };
     let mut gaps = Vec::new();
     let mut prev = None;
@@ -96,22 +117,22 @@ pub(crate) fn compile_window(
             }
             _ => push_first(&mut b, segment.code, extra, repeats)?,
         }
-        for (i, symbol) in segment.symbols.iter().enumerate() {
-            if *symbol == b'|' {
-                let lo = segment.prefix_bricks(i, scale)?;
-                let hi = segment.prefix_bricks(i + 1, scale)?;
-                let center = start as f64 + (lo as f64 + hi as f64) / 2.0;
-                let x = (center - phase_bricks) * XS as f64;
-                if x >= 0.0 && x <= width_bricks * XS as f64 {
-                    gaps.push(x);
+        if segment.has_gap {
+            for (i, &symbol) in segment.symbols.iter().enumerate() {
+                if symbol == b'|' {
+                    let lo = segment.prefix_bricks(i, scale)?;
+                    let hi = segment.prefix_bricks(i + 1, scale)?;
+                    let center = start as f64 + (lo as f64 + hi as f64) / 2.0;
+                    let x = (center - phase_bricks) * XS as f64;
+                    if x >= 0.0 && x <= width_bricks * XS as f64 {
+                        gaps.push(x);
+                    }
                 }
             }
         }
         prev = Some(segment.code);
     }
-    // Keep the partially visible first brick; the writer translates and clips it.
-    let skip = phase_bricks.max(0.0).floor() as i64;
-    let (unseen, markers, marker_widths) = markers_of(&b.pats, skip, phase_bricks, width_bricks);
+    let (unseen, markers, marker_widths) = b.markers.finish();
     Ok(WaveOut {
         pats: b.pats,
         len: b.len,
@@ -155,6 +176,7 @@ struct Segment<'a> {
     code: u8,
     continued: bool,
     sub: bool,
+    has_gap: bool,
     symbols: &'a [u8],
 }
 
@@ -196,9 +218,12 @@ impl<'a> Segments<'a> {
     }
 }
 
+const DOTS_8: u64 = u64::from_ne_bytes([b'.'; 8]);
+
 impl<'a> Iterator for Segments<'a> {
     type Item = Segment<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         // Controls have no duration, including at the beginning and end of a lane.
         while let Some(&control @ (b'<' | b'>')) = self.remaining.first() {
@@ -208,13 +233,39 @@ impl<'a> Iterator for Segments<'a> {
         let &first = self.remaining.first()?;
         let continued = matches!(first, b'.' | b'|');
         let code = if continued { self.prev } else { first };
+        let mut has_gap = first == b'|';
+        let rem = self.remaining;
+        let rlen = rem.len();
         let mut len = 1;
-        while self
-            .remaining
-            .get(len)
-            .is_some_and(|c| matches!(c, b'.' | b'|'))
-        {
-            len += 1;
+        if len < rlen && matches!(rem[len], b'.' | b'|') {
+            while len + 8 <= rlen {
+                let word = u64::from_ne_bytes([
+                    rem[len],
+                    rem[len + 1],
+                    rem[len + 2],
+                    rem[len + 3],
+                    rem[len + 4],
+                    rem[len + 5],
+                    rem[len + 6],
+                    rem[len + 7],
+                ]);
+                if word == DOTS_8 {
+                    len += 8;
+                } else {
+                    break;
+                }
+            }
+            while len < rlen {
+                let c = rem[len];
+                if c == b'.' {
+                    len += 1;
+                } else if c == b'|' {
+                    has_gap = true;
+                    len += 1;
+                } else {
+                    break;
+                }
+            }
         }
         let symbols = &self.remaining[..len];
         self.remaining = &self.remaining[len..];
@@ -223,6 +274,7 @@ impl<'a> Iterator for Segments<'a> {
             code,
             continued,
             sub: self.sub,
+            has_gap,
             symbols,
         })
     }
@@ -232,9 +284,70 @@ pub(crate) fn visible_bricks(w: &WaveOut) -> i64 {
     (w.len - w.skip).max(0)
 }
 
+struct MarkerTracker {
+    unseen: usize,
+    marks: Vec<f64>,
+    widths: Vec<f64>,
+    skip: i64,
+    left: f64,
+    right: f64,
+    pending: Option<(i64, i64)>,
+}
+
+impl MarkerTracker {
+    #[inline]
+    fn flush_span(&mut self, start: i64, end: i64) {
+        if end as f64 <= self.left {
+            self.unseen += 1;
+            return;
+        }
+        let vis_start = (start as f64).max(self.left);
+        let vis_end = (end as f64).min(self.right);
+        if vis_start >= vis_end {
+            return;
+        }
+        self.marks
+            .push((vis_start + vis_end) / 2.0 - (self.skip * XS) as f64);
+        self.widths.push(vis_end - vis_start);
+    }
+
+    #[inline]
+    fn push(&mut self, at: i64, end: i64, bus: bool, lead: Option<Code>) {
+        let at = at * XS;
+        let end = end * XS;
+        if bus && lead.is_none() {
+            if let Some((_, previous_end)) = self.pending.as_mut() {
+                if *previous_end == at {
+                    *previous_end = end;
+                    return;
+                }
+            }
+        }
+        if let Some((start, mut previous_end)) = self.pending.take() {
+            if matches!(lead, Some(Code::Soft(prev, _)) if matches!(x4(prev), Some(Code::Bus(_)))) {
+                previous_end = at + XLABEL;
+            }
+            self.flush_span(start, previous_end);
+        }
+        if bus {
+            self.pending = Some((at + if lead.is_some() { XLABEL } else { 0 }, end));
+        }
+    }
+
+    fn finish(mut self) -> (usize, Vec<f64>, Vec<f64>) {
+        if let Some((start, end)) = self.pending.take() {
+            self.flush_span(start, end);
+        }
+        (self.unseen, self.marks, self.widths)
+    }
+}
+
 struct Builder {
     pats: Vec<Pat>,
     len: i64,
+    skip: i64,
+    vis_end: i64,
+    markers: MarkerTracker,
 }
 
 fn too_long() -> Error {
@@ -261,12 +374,20 @@ fn bounded_add(a: i64, b: i64) -> Result<i64, ()> {
     a.checked_add(b).filter(|n| *n <= TOO_BIG as i64).ok_or(())
 }
 
+#[inline]
 fn uniform_count(times: f64, extra: f64) -> Result<i64, ()> {
+    if extra == 0.0 && times <= TOO_BIG / 2.0 {
+        return Ok((times as i64) * 2);
+    }
     let n = times * 2.0 * (extra + 1.0);
     Ok(1 + js_iter(n - 1.0)?)
 }
 
+#[inline]
 fn hold_count(times: f64, extra: f64) -> Result<i64, ()> {
+    if extra == 0.0 && times <= TOO_BIG / 2.0 {
+        return Ok(((times as i64) * 2 - 1).max(0));
+    }
     js_iter(times * 2.0 * (extra + 1.0) - 1.0)
 }
 
@@ -344,22 +465,23 @@ impl Builder {
         if count <= 0 {
             return Ok(());
         }
-        if let Some(Pat::Fill {
-            code: c, count: n, ..
-        }) = self.pats.last_mut()
-        {
-            if *c == code {
-                *n = n.checked_add(count).ok_or(())?;
-                self.len = bounded_add(self.len, count)?;
-                return Ok(());
+        let at = self.len;
+        let end = bounded_add(at, count)?;
+        self.markers
+            .push(at, end, matches!(code, Code::Bus(_)), None);
+        self.len = end;
+        if end > self.skip && at < self.vis_end {
+            if let Some(Pat::Fill {
+                code: c, count: n, ..
+            }) = self.pats.last_mut()
+            {
+                if *c == code {
+                    *n = n.checked_add(count).ok_or(())?;
+                    return Ok(());
+                }
             }
+            self.pats.push(Pat::Fill { at, code, count });
         }
-        self.pats.push(Pat::Fill {
-            at: self.len,
-            code,
-            count,
-        });
-        self.len = bounded_add(self.len, count)?;
         Ok(())
     }
 
@@ -368,14 +490,20 @@ impl Builder {
         if is_flat(lead) && lead == hold {
             return self.add_fill(hold, 1 + holds);
         }
+        let at = self.len;
         let n = 1 + holds;
-        self.pats.push(Pat::Lead {
-            at: self.len,
-            lead,
-            hold,
-            holds,
-        });
-        self.len = bounded_add(self.len, n)?;
+        let end = bounded_add(at, n)?;
+        self.markers
+            .push(at, end, matches!(hold, Code::Bus(_)), Some(lead));
+        self.len = end;
+        if end > self.skip && at < self.vis_end {
+            self.pats.push(Pat::Lead {
+                at,
+                lead,
+                hold,
+                holds,
+            });
+        }
         Ok(())
     }
 
@@ -395,32 +523,36 @@ impl Builder {
             .checked_mul(2)
             .and_then(|n| n.checked_mul(extra + 1))
             .ok_or(())?;
-        if let Some(Pat::Clock {
-            s0: a,
-            s1: b,
-            s2: c,
-            s3: d,
-            extra: e,
-            times: t,
-            ..
-        }) = self.pats.last_mut()
-        {
-            if *a == s0 && *b == s1 && *c == s2 && *d == s3 && *e == extra {
-                *t = t.checked_add(times).ok_or(())?;
-                self.len = bounded_add(self.len, bricks)?;
-                return Ok(());
+        let at = self.len;
+        let end = bounded_add(at, bricks)?;
+        self.markers.push(at, end, false, None);
+        self.len = end;
+        if end > self.skip && at < self.vis_end {
+            if let Some(Pat::Clock {
+                s0: a,
+                s1: b,
+                s2: c,
+                s3: d,
+                extra: e,
+                times: t,
+                ..
+            }) = self.pats.last_mut()
+            {
+                if *a == s0 && *b == s1 && *c == s2 && *d == s3 && *e == extra {
+                    *t = t.checked_add(times).ok_or(())?;
+                    return Ok(());
+                }
             }
+            self.pats.push(Pat::Clock {
+                at,
+                s0,
+                s1,
+                s2,
+                s3,
+                extra,
+                times,
+            });
         }
-        self.pats.push(Pat::Clock {
-            at: self.len,
-            s0,
-            s1,
-            s2,
-            s3,
-            extra,
-            times,
-        });
-        self.len = bounded_add(self.len, bricks)?;
         Ok(())
     }
 }
@@ -542,116 +674,76 @@ fn code_name(c: Code) -> String {
     }
 }
 
-fn markers_of(pats: &[Pat], skip: i64, phase: f64, width: f64) -> (usize, Vec<f64>, Vec<f64>) {
-    let mut unseen = 0usize;
-    let mut marks = Vec::new();
-    let mut widths = Vec::new();
-    let left = phase * XS as f64;
-    let right = left + width * XS as f64;
-    let mut finish = |(start, end): (i64, i64)| {
-        if end as f64 <= left {
-            unseen += 1;
-            return;
-        }
-        let vis_start = (start as f64).max(left);
-        let vis_end = (end as f64).min(right);
-        if vis_start >= vis_end {
-            return;
-        }
-        marks.push((vis_start + vis_end) / 2.0 - (skip * XS) as f64);
-        widths.push(vis_end - vis_start);
-    };
-    let mut pending: Option<(i64, i64)> = None;
-    for p in pats {
-        let (at, end, bus, lead) = match *p {
-            Pat::Fill { at, code, count } => (at, at + count, matches!(code, Code::Bus(_)), None),
+#[cfg(test)]
+fn visible_names(w: &WaveOut) -> Vec<String> {
+    let skip = w.skip.max(0);
+    let mut all = Vec::new();
+    for p in &w.pats {
+        match *p {
+            Pat::Fill { at, code, count } => {
+                let lo = at.max(skip);
+                let hi = at + count;
+                if lo < hi {
+                    let n = code_name(code);
+                    for _ in lo..hi {
+                        all.push(n.clone());
+                    }
+                }
+            }
             Pat::Lead {
                 at,
                 lead,
                 hold,
                 holds,
-            } => (at, at + 1 + holds, matches!(hold, Code::Bus(_)), Some(lead)),
-            Pat::Clock {
-                at, extra, times, ..
-            } => (at, at + 2 * (extra + 1) * times, false, None),
-        };
-        let at = at * XS;
-        let end = end * XS;
-        if bus && lead.is_none() {
-            if let Some((_, previous_end)) = pending.as_mut() {
-                if *previous_end == at {
-                    *previous_end = end;
-                    continue;
-                }
-            }
-        }
-        if let Some((start, mut previous_end)) = pending.take() {
-            // A bus continues into the outgoing transition up to its crossing.
-            if matches!(lead, Some(Code::Soft(prev, _)) if matches!(x4(prev), Some(Code::Bus(_)))) {
-                previous_end = at + XLABEL;
-            }
-            finish((start, previous_end));
-        }
-        if bus {
-            // The first value has a square left edge; later values start at
-            // the incoming transition crossing, including one-brick buses.
-            pending = Some((at + if lead.is_some() { XLABEL } else { 0 }, end));
-        }
-    }
-    if let Some(span) = pending {
-        finish(span);
-    }
-    (unseen, marks, widths)
-}
-
-#[cfg(test)]
-fn visible_names(w: &WaveOut) -> Vec<String> {
-    let mut all = Vec::new();
-    for p in &w.pats {
-        match *p {
-            Pat::Fill { code, count, .. } => {
-                let n = code_name(code);
-                for _ in 0..count {
-                    all.push(n.clone());
-                }
-            }
-            Pat::Lead {
-                lead, hold, holds, ..
             } => {
-                all.push(code_name(lead));
-                let n = code_name(hold);
-                for _ in 0..holds {
-                    all.push(n.clone());
+                if at >= skip {
+                    all.push(code_name(lead));
+                }
+                let lo = (at + 1).max(skip);
+                let hi = at + 1 + holds;
+                if lo < hi {
+                    let n = code_name(hold);
+                    for _ in lo..hi {
+                        all.push(n.clone());
+                    }
                 }
             }
             Pat::Clock {
+                at,
                 s0,
                 s1,
                 s2,
                 s3,
                 extra,
                 times,
-                ..
             } => {
+                let mut cur = at;
                 for _ in 0..times {
-                    all.push(code_name(s0));
-                    for _ in 0..extra {
-                        all.push(code_name(s1));
+                    if cur >= skip {
+                        all.push(code_name(s0));
                     }
-                    all.push(code_name(s2));
+                    cur += 1;
                     for _ in 0..extra {
-                        all.push(code_name(s3));
+                        if cur >= skip {
+                            all.push(code_name(s1));
+                        }
+                        cur += 1;
+                    }
+                    if cur >= skip {
+                        all.push(code_name(s2));
+                    }
+                    cur += 1;
+                    for _ in 0..extra {
+                        if cur >= skip {
+                            all.push(code_name(s3));
+                        }
+                        cur += 1;
                     }
                 }
             }
         }
     }
-    let skip = w.skip.max(0) as usize;
-    if skip >= all.len() {
-        Vec::new()
-    } else {
-        all.split_off(skip)
-    }
+    all
 }
 
 #[cfg(test)]

@@ -64,7 +64,10 @@ pub(crate) struct Digit {
 #[derive(Clone, Debug)]
 pub(crate) struct Scene {
     pub nodes: Vec<Node>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub segs: Vec<Seg>,
+    pub paths: Vec<(Vec<(i64, i64)>, bool)>,
+    pub dots: Vec<(i64, i64)>,
     pub digits: Vec<Digit>,
     pub title: Option<String>,
     pub footer: Option<String>,
@@ -178,6 +181,8 @@ fn empty_scene(chart: &Chart) -> Scene {
     Scene {
         nodes: Vec::new(),
         segs: Vec::new(),
+        paths: Vec::new(),
+        dots: Vec::new(),
         digits: Vec::new(),
         title,
         footer,
@@ -223,9 +228,13 @@ fn place_caption(
     translate_digits(&mut digits, dx, dy);
     let title_at = (width / 2, PAD + 16);
     let footer_at = (width / 2, height - PAD - 6);
+    let paths = build_polylines(&segs);
+    let dots = build_dots(&paths);
     Scene {
         nodes,
         segs,
+        paths,
+        dots,
         digits,
         title,
         footer,
@@ -234,6 +243,51 @@ fn place_caption(
         width,
         height,
     }
+}
+
+/// Join touching segments into wires. A wire ends where an arrow lands.
+pub(crate) fn build_polylines(segs: &[Seg]) -> Vec<(Vec<(i64, i64)>, bool)> {
+    let mut paths: Vec<(Vec<(i64, i64)>, bool)> = Vec::with_capacity(segs.len() / 2 + 1);
+    for seg in segs {
+        let (from, to) = ((seg.x0, seg.y0), (seg.x1, seg.y1));
+        match paths.last_mut() {
+            Some((points, false)) if points.last() == Some(&from) => {
+                points.push(to);
+                if seg.arrow {
+                    paths.last_mut().unwrap().1 = true;
+                }
+            }
+            _ => paths.push((vec![from, to], seg.arrow)),
+        }
+    }
+    paths
+}
+
+fn build_dots(paths: &[(Vec<(i64, i64)>, bool)]) -> Vec<(i64, i64)> {
+    let mut by_tip: Vec<((i64, i64), usize)> = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, arrow))| *arrow)
+        .map(|(idx, (points, _))| (*points.last().unwrap(), idx))
+        .collect();
+    if by_tip.is_empty() {
+        return Vec::new();
+    }
+    by_tip.sort_unstable_by_key(|&(tip, _)| tip);
+    let mut dots = Vec::new();
+    let mut i = 0;
+    while i < by_tip.len() {
+        let tip = by_tip[i].0;
+        let mut j = i + 1;
+        while j < by_tip.len() && by_tip[j].0 == tip {
+            j += 1;
+        }
+        dots.extend(crate::draw::junctions_iter(
+            by_tip[i..j].iter().map(|&(_, idx)| paths[idx].0.as_slice()),
+        ));
+        i = j;
+    }
+    dots
 }
 
 fn layout_block(state: &crate::asm::State, names: &HashMap<&str, usize>) -> Block {
@@ -451,27 +505,17 @@ fn route(blocks: &[Block], segs: &mut Vec<Seg>) {
         // Exits bound for one state merge: they share a drop column and one
         // row under the block. A right-hand exit steps out past every node
         // below it, so its drop never runs down a diamond tip or a box.
-        let mut targets: Vec<usize> = Vec::new();
+        let mut targets: Vec<(usize, i64)> = Vec::new();
         for exit in &leaving {
-            if !targets.contains(&exit.target) {
-                targets.push(exit.target);
+            if let Some(entry) = targets.iter_mut().find(|(t, _)| *t == exit.target) {
+                entry.1 = entry.1.max(exit.x);
+            } else {
+                targets.push((exit.target, exit.x));
             }
         }
-        targets.sort_by_key(|&target| {
-            let x = leaving
-                .iter()
-                .filter(|exit| exit.target == target)
-                .map(|exit| exit.x)
-                .max()
-                .unwrap_or(0);
-            if target > index {
-                (1, -x)
-            } else {
-                (0, x)
-            }
-        });
+        targets.sort_by_key(|&(target, x)| if target > index { (1, -x) } else { (0, x) });
         let mut last_column = i64::MIN;
-        for (row, &target) in targets.iter().enumerate() {
+        for (row, &(target, _)) in targets.iter().enumerate() {
             let group: Vec<&&Port> = leaving
                 .iter()
                 .filter(|exit| exit.target == target)
@@ -763,8 +807,14 @@ fn geometry_bounds(nodes: &[Node], segs: &[Seg], digits: &[Digit]) -> (i64, i64,
         point(seg.x0, seg.y0);
         point(seg.x1, seg.y1);
     }
+    // Digit labels are always "0" or "1", both width 640/1000 em at 11px -> ceil(7.6032) + 2 = 10.
+    const DIGIT_W: i64 = 10;
     for digit in digits {
-        let w = text_width(digit.text, 11.0).ceil() as i64 + 2;
+        let w = if digit.text == "0" || digit.text == "1" {
+            DIGIT_W
+        } else {
+            text_width(digit.text, 11.0).ceil() as i64 + 2
+        };
         let x = if digit.end { digit.x - w } else { digit.x };
         point(x, digit.y - 12);
         point(x + w, digit.y + 4);

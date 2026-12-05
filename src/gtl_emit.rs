@@ -20,7 +20,13 @@ pub(crate) fn write(
 ) -> Result<(), Error> {
     let gates = net.gates.len();
     let desc = format!("{gates} {}", if gates == 1 { "gate" } else { "gates" });
-    draw::begin(
+    out.reserve(
+        1024 + scene.gates.len() * 640
+            + scene.wires.len() * 140
+            + scene.pills.len() * 256
+            + scene.nets.len() * 128,
+    );
+    let id_offsets = draw::begin(
         out,
         "tgw gtl",
         scene.width + MARGIN * 2,
@@ -32,7 +38,7 @@ pub(crate) fn write(
         scheme,
     );
     paint(scene, out, scheme);
-    draw::finish(out, indent);
+    draw::finish(out, id_offsets, indent);
     Ok(())
 }
 
@@ -46,7 +52,7 @@ fn paint(scene: &Scene, out: &mut Vec<u8>, scheme: &Scheme) {
     for gate in &scene.gates {
         draw::outline_shadow(
             out,
-            &shape(gate.kind, gate.x, gate.y + 2, gate.w, gate.h),
+            |buf| push_shape(buf, gate.kind, gate.x, gate.y + 2, gate.w, gate.h),
             scheme,
         );
     }
@@ -82,21 +88,21 @@ fn symbol(out: &mut Vec<u8>, gate: &Symbol, scheme: &Scheme) {
     let (x, y, w, h) = (gate.x, gate.y, gate.w, gate.h);
     draw::outline(
         out,
-        &shape(gate.kind, x, y, w, h),
+        |buf| push_shape(buf, gate.kind, x, y, w, h),
         scheme.gate_fill,
         scheme.gate_ink,
     );
     if matches!(gate.kind, Kind::Xor | Kind::Xnor) {
-        let mut d = Vec::new();
-        d.push(b'M');
-        push_pair(&mut d, x - 1, y + h);
-        d.push(b'Q');
-        push_pair(&mut d, x - 1 + (w - 8) * 3 / 10, y + h / 2);
-        d.push(b' ');
-        push_pair(&mut d, x - 1, y);
         draw::outline(
             out,
-            std::str::from_utf8(&d).unwrap(),
+            |d| {
+                d.push(b'M');
+                push_pair(d, x - 1, y + h);
+                d.push(b'Q');
+                push_pair(d, x - 1 + (w - 8) * 3 / 10, y + h / 2);
+                d.push(b' ');
+                push_pair(d, x - 1, y);
+            },
             "none",
             scheme.gate_ink,
         );
@@ -147,22 +153,21 @@ fn symbol(out: &mut Vec<u8>, gate: &Symbol, scheme: &Scheme) {
 }
 
 /// The distinctive outline of each gate inside its `w` by `h` box.
-pub(crate) fn shape(kind: Kind, x: i64, y: i64, w: i64, h: i64) -> String {
-    let mut d = Vec::new();
+pub(crate) fn push_shape(d: &mut Vec<u8>, kind: Kind, x: i64, y: i64, w: i64, h: i64) {
     let mid = y + h / 2;
     match kind {
         Kind::And | Kind::Nand => {
             let r = h / 2;
             d.push(b'M');
-            push_pair(&mut d, x, y);
+            push_pair(d, x, y);
             d.push(b'H');
-            push_i64(&mut d, x + w - r);
-            d.extend_from_slice(b"A");
-            push_pair(&mut d, r, r);
+            push_i64(d, x + w - r);
+            d.push(b'A');
+            push_pair(d, r, r);
             d.extend_from_slice(b" 0 0 1 ");
-            push_pair(&mut d, x + w - r, y + h);
+            push_pair(d, x + w - r, y + h);
             d.push(b'H');
-            push_i64(&mut d, x);
+            push_i64(d, x);
             d.push(b'Z');
         }
         Kind::Or | Kind::Nor | Kind::Xor | Kind::Xnor => {
@@ -173,44 +178,43 @@ pub(crate) fn shape(kind: Kind, x: i64, y: i64, w: i64, h: i64) -> String {
             };
             let span = x + w - left;
             d.push(b'M');
-            push_pair(&mut d, left, y);
+            push_pair(d, left, y);
             d.push(b'Q');
-            push_pair(&mut d, left + span * 3 / 5, y);
+            push_pair(d, left + span * 3 / 5, y);
             d.push(b' ');
-            push_pair(&mut d, x + w, mid);
+            push_pair(d, x + w, mid);
             d.push(b'Q');
-            push_pair(&mut d, left + span * 3 / 5, y + h);
+            push_pair(d, left + span * 3 / 5, y + h);
             d.push(b' ');
-            push_pair(&mut d, left, y + h);
+            push_pair(d, left, y + h);
             d.push(b'Q');
-            push_pair(&mut d, left + span * 3 / 10, mid);
+            push_pair(d, left + span * 3 / 10, mid);
             d.push(b' ');
-            push_pair(&mut d, left, y);
+            push_pair(d, left, y);
             d.push(b'Z');
         }
         Kind::Not => {
             d.push(b'M');
-            push_pair(&mut d, x, y);
+            push_pair(d, x, y);
             d.push(b'L');
-            push_pair(&mut d, x + w, mid);
+            push_pair(d, x + w, mid);
             d.push(b'L');
-            push_pair(&mut d, x, y + h);
+            push_pair(d, x, y + h);
             d.push(b'Z');
         }
         Kind::Mux => {
             let slant = h / 5;
             d.push(b'M');
-            push_pair(&mut d, x, y);
+            push_pair(d, x, y);
             d.push(b'L');
-            push_pair(&mut d, x + w, y + slant);
+            push_pair(d, x + w, y + slant);
             d.push(b'L');
-            push_pair(&mut d, x + w, y + h - slant);
+            push_pair(d, x + w, y + h - slant);
             d.push(b'L');
-            push_pair(&mut d, x, y + h);
+            push_pair(d, x, y + h);
             d.push(b'Z');
         }
     }
-    String::from_utf8(d).unwrap()
 }
 
 fn push_pair(d: &mut Vec<u8>, x: i64, y: i64) {

@@ -1,42 +1,18 @@
 [package]
 name = "tgw"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "The Great Wave: fast timing diagrams"
 authors = ["eaSyMaxSU"]
 license = "MIT"
 publish = false
 
-[features]
-default = ["view"]
-watch = ["dep:notify"]
-view = [
-    "watch",
-    "dep:gpui-kit",
-    "dep:image",
-    "dep:objc2",
-    "dep:objc2-app-kit",
-    "dep:objc2-foundation",
-    "dep:embed-resource",
-]
-
-[dependencies]
-gpui-kit = { version = "=0.8.1", optional = true, default-features = false, features = ["gpui-fast"] }
-image = { version = "0.25", optional = true, default-features = false, features = ["png", "ico"] }
-notify = { version = "8", optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { version = "0.6", optional = true }
-objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSData"] }
-
-[target.'cfg(windows)'.build-dependencies]
-embed-resource = { version = "3", optional = true }
-
 [[bin]]
 name = "tgw"
 path = "src/main.rs"
 
-[[example]]
-name = "icon"
-required-features = ["view"]
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

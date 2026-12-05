@@ -1,3 +1,10 @@
+const DEC_DIGITS_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline]
 pub(crate) fn push_i64(buf: &mut Vec<u8>, n: i64) {
     if n < 0 {
         buf.push(b'-');
@@ -5,21 +12,56 @@ pub(crate) fn push_i64(buf: &mut Vec<u8>, n: i64) {
     push_u64(buf, n.unsigned_abs());
 }
 
+#[inline]
 pub(crate) fn push_u64(buf: &mut Vec<u8>, mut n: u64) {
+    if n < 10 {
+        buf.push(b'0' + n as u8);
+        return;
+    }
+    if n < 100 {
+        let d = (n as usize) * 2;
+        buf.extend_from_slice(&DEC_DIGITS_LUT[d..d + 2]);
+        return;
+    }
+    if n < 10_000 {
+        let hi = (n / 100) as usize;
+        let lo = (n % 100) as usize * 2;
+        if hi < 10 {
+            buf.extend_from_slice(&[b'0' + hi as u8, DEC_DIGITS_LUT[lo], DEC_DIGITS_LUT[lo + 1]]);
+        } else {
+            let h = hi * 2;
+            buf.extend_from_slice(&[
+                DEC_DIGITS_LUT[h],
+                DEC_DIGITS_LUT[h + 1],
+                DEC_DIGITS_LUT[lo],
+                DEC_DIGITS_LUT[lo + 1],
+            ]);
+        }
+        return;
+    }
     let mut tmp = [0u8; 20];
     let mut i = tmp.len();
-    loop {
+    while n >= 100 {
+        let d = (n % 100) as usize * 2;
+        n /= 100;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[d];
+        tmp[i + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n < 10 {
         i -= 1;
-        tmp[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        tmp[i] = b'0' + n as u8;
+    } else {
+        let d = n as usize * 2;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[d];
+        tmp[i + 1] = DEC_DIGITS_LUT[d + 1];
     }
     buf.extend_from_slice(&tmp[i..]);
 }
 
 /// Append a finite coordinate with millipixel precision and no negative zero.
+#[inline]
 pub(crate) fn push_f64(buf: &mut Vec<u8>, n: f64) {
     if !n.is_finite() {
         buf.push(b'0');
@@ -39,86 +81,157 @@ pub(crate) fn push_f64(buf: &mut Vec<u8>, n: f64) {
         buf.push(b'-');
     }
     push_u64(buf, scaled / 1000);
-    let frac = (scaled % 1000) as u16;
+    let frac = (scaled % 1000) as usize;
     if frac != 0 {
-        buf.push(b'.');
-        buf.push(b'0' + (frac / 100) as u8);
-        if !frac.is_multiple_of(100) {
-            buf.push(b'0' + (frac / 10 % 10) as u8);
-            if !frac.is_multiple_of(10) {
-                buf.push(b'0' + (frac % 10) as u8);
-            }
+        let hi = frac / 10;
+        let lo = frac % 10;
+        let d = hi * 2;
+        if lo != 0 {
+            buf.extend_from_slice(&[
+                b'.',
+                DEC_DIGITS_LUT[d],
+                DEC_DIGITS_LUT[d + 1],
+                b'0' + lo as u8,
+            ]);
+        } else if DEC_DIGITS_LUT[d + 1] != b'0' {
+            buf.extend_from_slice(&[b'.', DEC_DIGITS_LUT[d], DEC_DIGITS_LUT[d + 1]]);
+        } else {
+            buf.extend_from_slice(&[b'.', DEC_DIGITS_LUT[d]]);
         }
     }
 }
 
+// 0 = safe byte, 1 = needs XML escape, 2 = 0xEF lead byte (check for U+FFFE/U+FFFF).
+const ESC_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        t[i] = 1;
+        i += 1;
+    }
+    t[b'&' as usize] = 1;
+    t[b'<' as usize] = 1;
+    t[b'>' as usize] = 1;
+    t[b'"' as usize] = 1;
+    t[b'\'' as usize] = 1;
+    t[0xef] = 2;
+    t
+};
+
+#[inline]
 pub(crate) fn push_esc(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut start = 0;
-    for (i, c) in s.char_indices() {
-        let escaped: &[u8] = match c {
-            '&' => b"&amp;",
-            '<' => b"&lt;",
-            '>' => b"&gt;",
-            '"' => b"&quot;",
-            '\'' => b"&apos;",
-            '\t' => b"&#9;",
-            '\n' => b"&#10;",
-            '\r' => b"&#13;",
-            // XML 1.0 forbids these characters, even as numeric references.
-            '\u{0}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => b"\xef\xbf\xbd",
-            _ => continue,
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        let cls = ESC_CLASS[b as usize];
+        if cls == 0 {
+            i += 1;
+            continue;
+        }
+        if cls == 2 {
+            // U+FFFE = EF BF BE, U+FFFF = EF BF BF
+            if i + 2 < len && bytes[i + 1] == 0xbf && (bytes[i + 2] == 0xbe || bytes[i + 2] == 0xbf)
+            {
+                if start < i {
+                    buf.extend_from_slice(&bytes[start..i]);
+                }
+                buf.extend_from_slice(b"\xef\xbf\xbd");
+                i += 3;
+                start = i;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let escaped: &[u8] = match b {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&apos;",
+            b'\t' => b"&#9;",
+            b'\n' => b"&#10;",
+            b'\r' => b"&#13;",
+            // XML 1.0 forbids other ASCII control bytes, even as numeric references.
+            _ => b"\xef\xbf\xbd",
         };
-        buf.extend_from_slice(&s.as_bytes()[start..i]);
+        if start < i {
+            buf.extend_from_slice(&bytes[start..i]);
+        }
         buf.extend_from_slice(escaped);
-        start = i + c.len_utf8();
+        i += 1;
+        start = i;
     }
-    buf.extend_from_slice(&s.as_bytes()[start..]);
+    if start < len {
+        buf.extend_from_slice(&bytes[start..]);
+    }
 }
 
+#[inline]
 fn tag_end(src: &[u8], start: usize) -> usize {
-    if src[start..].starts_with(b"<!--") {
-        return src[start + 4..]
-            .windows(3)
-            .position(|s| s == b"-->")
-            .map_or(src.len(), |i| start + 4 + i + 3);
-    }
-    if src[start..].starts_with(b"<![CDATA[") {
-        return src[start + 9..]
-            .windows(3)
-            .position(|s| s == b"]]>")
-            .map_or(src.len(), |i| start + 9 + i + 3);
-    }
-    let mut quote = None;
-    for (i, &byte) in src.iter().enumerate().skip(start + 1) {
-        if quote == Some(byte) {
-            quote = None;
-        } else if quote.is_none() {
-            match byte {
-                b'\'' | b'"' => quote = Some(byte),
-                b'>' => return i + 1,
-                _ => {}
-            }
+    let len = src.len();
+    if start + 1 < len && src[start + 1] == b'!' {
+        if src[start..].starts_with(b"<!--") {
+            return src[start + 4..]
+                .windows(3)
+                .position(|s| s == b"-->")
+                .map_or(len, |i| start + 4 + i + 3);
+        }
+        if src[start..].starts_with(b"<![CDATA[") {
+            return src[start + 9..]
+                .windows(3)
+                .position(|s| s == b"]]>")
+                .map_or(len, |i| start + 9 + i + 3);
         }
     }
-    src.len()
+    let mut quote = 0u8;
+    let mut i = start + 1;
+    while i < len {
+        let byte = src[i];
+        if quote != 0 {
+            if byte == quote {
+                quote = 0;
+            }
+        } else if byte == b'>' {
+            return i + 1;
+        } else if byte == b'"' || byte == b'\'' {
+            quote = byte;
+        }
+        i += 1;
+    }
+    len
 }
+
+const SPACES: [u8; 64] = [b' '; 64];
 
 pub(crate) fn prettify(src: &[u8], ind: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() + src.len() / 4);
     let mut depth = 0usize;
     let mut text_depth = None;
     let mut i = 0;
-    while i < src.len() {
+    let len = src.len();
+    let ind = ind as usize;
+    while i < len {
         if src[i] == b'<' {
-            let closing = i + 1 < src.len() && src[i + 1] == b'/';
-            let special = matches!(src.get(i + 1), Some(b'!' | b'?'));
+            let next = if i + 1 < len { src[i + 1] } else { 0 };
+            let closing = next == b'/';
+            let special = next == b'!' || next == b'?';
             if closing {
                 depth = depth.saturating_sub(1);
             }
             if !out.is_empty() && text_depth.is_none() {
                 out.push(b'\n');
-                let n = depth * ind as usize;
-                out.extend(std::iter::repeat_n(b' ', n));
+                let mut n = depth * ind;
+                while n >= SPACES.len() {
+                    out.extend_from_slice(&SPACES);
+                    n -= SPACES.len();
+                }
+                if n > 0 {
+                    out.extend_from_slice(&SPACES[..n]);
+                }
             }
             let start = i;
             i = tag_end(src, start);
@@ -128,24 +241,29 @@ pub(crate) fn prettify(src: &[u8], ind: u8) -> Vec<u8> {
                 text_depth = None;
             }
             if !closing && !self_close && !special {
-                let name_start = start + 1;
-                let name_end = src[name_start..i]
-                    .iter()
-                    .position(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
-                    .map_or(i, |n| name_start + n);
-                if text_depth.is_none()
-                    && matches!(
+                if text_depth.is_none() {
+                    let name_start = start + 1;
+                    let mut name_end = name_start;
+                    while name_end < i {
+                        let c = src[name_end];
+                        if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
+                            break;
+                        }
+                        name_end += 1;
+                    }
+                    if matches!(
                         &src[name_start..name_end],
                         b"text" | b"tspan" | b"textPath" | b"style" | b"title" | b"desc"
-                    )
-                {
-                    text_depth = Some(depth);
+                    ) {
+                        text_depth = Some(depth);
+                    }
                 }
                 depth += 1;
             }
         } else {
             let start = i;
-            while i < src.len() && src[i] != b'<' {
+            i += 1;
+            while i < len && src[i] != b'<' {
                 i += 1;
             }
             out.extend_from_slice(&src[start..i]);
@@ -153,6 +271,10 @@ pub(crate) fn prettify(src: &[u8], ind: u8) -> Vec<u8> {
     }
     out.push(b'\n');
     out
+}
+
+pub(crate) fn prettify_in_place(out: &mut Vec<u8>, ind: u8) {
+    *out = prettify(out, ind);
 }
 
 #[cfg(test)]

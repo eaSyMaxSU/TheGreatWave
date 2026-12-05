@@ -1,12 +1,39 @@
 //! Conservative advance estimates for the SVG's system sans-serif font stack.
 //! These are layout metrics, not embedded fonts; the browser still shapes text.
 
+const ASCII_WIDTHS: [u16; 128] = {
+    let mut t = [0u16; 128];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = match i {
+            0x9 | 0xa | 0xd => 278,
+            0x30..=0x39 => 640,
+            _ => WIDTHS[i],
+        };
+        i += 1;
+    }
+    t
+};
+
+#[inline]
 pub fn text_width(s: &str, size: f64) -> f64 {
     let size = if size.is_finite() && size > 0.0 {
         size
     } else {
         12.0
     };
+    if s.is_ascii() {
+        let mut width = 0_u64;
+        for &b in s.as_bytes() {
+            width += ASCII_WIDTHS[b as usize] as u64;
+        }
+        return width as f64 * size * 1.08 / 1000.0;
+    }
+    text_width_unicode(s, size)
+}
+
+#[cold]
+fn text_width_unicode(s: &str, size: f64) -> f64 {
     let mut width = 0_u64;
     let mut cluster = 0_u16;
     let mut emoji_cluster = false;

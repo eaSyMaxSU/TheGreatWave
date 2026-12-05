@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: New release tag matching Cargo.toml (for example v0.1.0)
+        description: New release tag matching Cargo.toml (for example v0.3.0)
         required: true
         type: string
 
@@ -22,17 +22,37 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            apt_packages: ""
+            runner: ""
+            rustflags: ""
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-musl
+            apt_packages: "gcc-aarch64-linux-gnu qemu-user"
+            runner: "qemu-aarch64"
+            rustflags: ""
+          - os: ubuntu-22.04
+            target: armv7-unknown-linux-musleabihf
+            apt_packages: "gcc-arm-linux-gnueabihf qemu-user"
+            runner: "qemu-arm"
             rustflags: ""
           - os: macos-15
             target: aarch64-apple-darwin
+            apt_packages: ""
+            runner: ""
             rustflags: ""
           - os: windows-2022
             target: x86_64-pc-windows-msvc
+            apt_packages: ""
+            runner: ""
             rustflags: "-C target-feature=+crt-static"
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm
       MACOSX_DEPLOYMENT_TARGET: "15.0"
       RUSTFLAGS: ${{ matrix.rustflags }}
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -41,13 +61,11 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+      - name: Install Linux cross-compilation tools
+        if: matrix.apt_packages != ''
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev \
-            libfreetype6-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libx11-dev libx11-xcb-dev libxcb1-dev libssl-dev libvulkan-dev
+          sudo apt-get install -y ${{ matrix.apt_packages }}
       - name: Install pinned Rust toolchain
         run: |
           rustup show
@@ -63,18 +81,26 @@ jobs:
             existing="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")"
             test -z "$existing" || { echo "Manual releases require a new tag"; exit 1; }
           fi
-      - name: Build combined renderer, viewer, and watcher
+      - name: Build release binary
         run: cargo build --locked --release --bin tgw --target '${{ matrix.target }}'
       - name: Test release build
         run: cargo test --locked --release --target '${{ matrix.target }}'
       - name: Package and smoke-test executable
-        run: python scripts/package-release.py '${{ matrix.target }}' "$RELEASE_TAG"
+        run: |
+          if [[ -n '${{ matrix.runner }}' ]]; then
+            python scripts/package-release.py '${{ matrix.target }}' "$RELEASE_TAG" --runner '${{ matrix.runner }}'
+          else
+            python scripts/package-release.py '${{ matrix.target }}' "$RELEASE_TAG"
+          fi
       - name: Inspect native dependencies
         if: runner.os != 'Windows'
         run: |
           case '${{ runner.os }}' in
-            Linux) ldd target/${{ matrix.target }}/release/tgw ;;
-            macOS) otool -L target/${{ matrix.target }}/release/tgw ;;
+            Linux)
+              file "target/${{ matrix.target }}/release/tgw"
+              readelf -d "target/${{ matrix.target }}/release/tgw" | grep NEEDED || echo "Static binary (no shared library dependencies)"
+              ;;
+            macOS) otool -L "target/${{ matrix.target }}/release/tgw" ;;
           esac
       - name: Inspect Windows DLL dependencies
         if: runner.os == 'Windows'
@@ -91,7 +117,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish all three platforms
+    name: Publish release archives
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -113,27 +139,33 @@ jobs:
           cd dist
           sha256sum *.tar.gz *.zip > SHA256SUMS
           cat > /tmp/release-notes.md <<'NOTES'
-          One executable per platform, with the renderer, live viewer, and file watcher enabled. Extract the archive; no Rust installation or source checkout is needed. Each archive includes examples and documentation.
+          Single-binary, zero-dependency pure Rust SVG renderer for timing diagrams (`@wvf`), ASM charts (`@asm`), HLS schedules (`@hls`), and gate netlists (`@gtl`). Extract the archive; no Rust installation, GUI libraries, or source checkout is needed. Each archive includes examples and documentation.
 
           | Platform | Download suffix | Requirements |
           | --- | --- | --- |
-          | macOS Apple Silicon | `aarch64-apple-darwin.tar.gz` | macOS 15 or newer |
-          | Arch Linux x86_64 | `x86_64-unknown-linux-gnu.tar.gz` | X11 or Wayland, system libraries and a Vulkan driver (see README) |
+          | macOS Apple Silicon (ARM64) | `aarch64-apple-darwin.tar.gz` | macOS 15 or newer |
+          | Linux x86_64 | `x86_64-unknown-linux-gnu.tar.gz` | glibc 2.35 or newer |
+          | Raspberry Pi / Linux ARM64 (64-bit) | `aarch64-unknown-linux-musl.tar.gz` | Static binary; runs on Raspberry Pi 3/4/5/Zero 2 W (64-bit) and any ARM64 Linux |
+          | Raspberry Pi / Linux ARMv7 (32-bit) | `armv7-unknown-linux-musleabihf.tar.gz` | Static binary; runs on Raspberry Pi 2/3/4/Zero 2 W (32-bit hard-float) and ARMv7 Linux |
           | Windows x86_64 | `x86_64-pc-windows-msvc.zip` | Windows 10 or newer; C runtime statically linked |
 
           From the extracted folder:
 
           ```sh
           ./tgw examples/transfer.tgw -o transfer.svg
-          ./tgw examples/transfer.tgw --view
-          ./tgw examples/transfer.tgw -o transfer.svg --watch
+          ./tgw examples/asm.tgw -o asm.svg
+          ./tgw examples/hls.tgw -o hls.svg
+          ./tgw examples/gtl.tgw -o gtl.svg
+          ./tgw examples/transfer.tgw --convert
           ```
 
-          In Windows PowerShell, use `.\tgw.exe` instead of `./tgw`. `--view` already watches for edits; add `-o transfer.svg` to update an SVG file as well. All four diagram types are supported.
+          In Windows PowerShell, use `.\tgw.exe` instead of `./tgw`.
 
-          The binaries are unsigned and macOS is not notarized. Only after verifying the download and checksum, use the operating system's per-file approval if it blocks execution; see the bundled README. SHA256SUMS covers all three archives.
-
-          Native release tests cover rendering and watch-mode updates on each platform. Interactive viewer tests need a desktop and are not run by this workflow.
+          The binaries are unsigned and macOS is not notarized. Only after verifying the download and checksum, use the operating system's per-file approval if it blocks execution; see the bundled README. `SHA256SUMS` covers all five archives.
           NOTES
-          gh release create "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS \
-            --target "$RELEASE_COMMIT" --title "The Great Wave $RELEASE_TAG" --notes-file /tmp/release-notes.md
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" *.tar.gz *.zip SHA256SUMS \
+              --target "$RELEASE_COMMIT" --title "The Great Wave $RELEASE_TAG" --notes-file /tmp/release-notes.md
+          fi
