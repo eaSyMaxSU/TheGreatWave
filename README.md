@@ -25,7 +25,7 @@ Use timing diagrams to explain signal relationships, ASM charts to describe cont
 
 ## Download and run
 
-Download the matching archive from [GitHub Releases](https://github.com/eaSyMaxSU/TheGreatWave/releases/latest). Every download contains a standalone `tgw` executable; no Rust installation, GUI libraries, or source checkout is needed. Extract it and run `tgw` from a terminal, or copy the executable to a directory on your `PATH`. Examples, this README, and the license are included.
+For previously published binaries, download the matching archive from [GitHub Releases](https://github.com/eaSyMaxSU/TheGreatWave/releases/latest). To use the code in this checkout, [build from source](#builds). Each binary archive contains a standalone `tgw` executable, examples, the README, and the license. Extract it and run `tgw` from a terminal, or copy the executable to a directory on your `PATH`. No Rust installation, GUI libraries, or source checkout is needed to run the prebuilt executable.
 
 | Platform | Archive suffix | Requirements |
 | --- | --- | --- |
@@ -773,16 +773,6 @@ cargo build --locked --release
 ```
 
 `rust-toolchain.toml` pins the compiler.
-
-The release workflow builds, tests, and packages five targets with `--locked`:
-
-- `x86_64-unknown-linux-gnu` (Linux x86_64)
-- `aarch64-unknown-linux-musl` (Raspberry Pi / Linux ARM64, statically linked, tested under QEMU)
-- `armv7-unknown-linux-musleabihf` (Raspberry Pi / Linux ARMv7 hard-float, statically linked, tested under QEMU)
-- `aarch64-apple-darwin` (macOS Apple Silicon)
-- `x86_64-pc-windows-msvc` (Windows x86_64, statically linked C runtime)
-
-Run the **Release** workflow with a new tag such as `v0.3.0`, or push a `v*` tag; the tag must match the package version in `Cargo.toml`. Only after all targets pass does it publish the archives and `SHA256SUMS` to GitHub Releases. The packager smoke-tests the copied executable outside the source tree.
 
 ## Platforms
 
