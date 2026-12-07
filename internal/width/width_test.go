@@ -63,3 +63,37 @@ func TestInvalidSizesUseFiniteDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestSpecialSpacesZeroWidthAndBoundaries(t *testing.T) {
+	// Zero-width BOM and soft hyphen contribute 0 advance.
+	if got := TextWidth("\ufeff\u00ad", 12.0); got != 0.0 {
+		t.Fatalf("zero-width chars = %v, want 0", got)
+	}
+	// Special Unicode spaces match exact table values and IEEE-754 order.
+	cases := []struct {
+		s string
+		w uint64
+	}{
+		{"\t", 278},
+		{"\u2000", 500},
+		{"\u2001", 1000},
+		{"\u2004", 333},
+		{"\u2005", 250},
+		{"\u2006", 167},
+		{"\u2007", 640},
+		{"\u2008", 278},
+		{"\u2009", 200},
+		{"\u200a", 100},
+		{"\u202f", 200},
+		{"\u3000", 1000},
+		{"0", 640},
+		{"\u024f", 510},  // last entry in widths table (591)
+		{"\u0250", 1000}, // first entry past widths table (592)
+	}
+	for _, tc := range cases {
+		want := float64(tc.w) * 12.0 * 1.08 / 1000.0
+		if got := TextWidth(tc.s, 12.0); got != want {
+			t.Errorf("TextWidth(%q, 12) = %v, want %v", tc.s, got, want)
+		}
+	}
+}

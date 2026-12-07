@@ -177,6 +177,9 @@ var Dark = Scheme{
 
 // Bus returns the fill color for bus state n (3..9), defaulting to BusPlain.
 func (s *Scheme) Bus(n uint8) string {
+	if s == nil {
+		s = &Light
+	}
 	switch n {
 	case 3:
 		return s.Bus3
@@ -200,6 +203,9 @@ func (s *Scheme) Bus(n uint8) string {
 // Mark returns the color of an over/under mark. Anything other than '2'-'8'
 // returns InkFull.
 func (s *Scheme) Mark(symbol byte) string {
+	if s == nil {
+		s = &Light
+	}
 	switch symbol {
 	case '2':
 		return s.Mark2

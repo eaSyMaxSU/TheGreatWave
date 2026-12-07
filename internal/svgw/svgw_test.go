@@ -18,7 +18,7 @@ func TestIntegerWriterHandlesFullSignedRange(t *testing.T) {
 			t.Fatalf("AppendI64(%d) = %q, want %q", n, got, want)
 		}
 	}
-	for _, u := range []uint64{0, 9, 10, 99, 100, 999, 1000, 9999, 10000, math.MaxUint64} {
+	for _, u := range []uint64{0, 9, 10, 99, 100, 999, 1000, 9999, 10000, 99999, 100000, 999999, 1000000, math.MaxUint64} {
 		got := string(AppendU64(nil, u))
 		want := strconv.FormatUint(u, 10)
 		if got != want {
@@ -33,12 +33,26 @@ func TestCoordinatesKeepSubpixelPrecisionAndLargeFiniteValues(t *testing.T) {
 		want  string
 	}{
 		{0.0, "0"},
+		{math.Copysign(0, -1), "0"},
 		{-0.0001, "0"},
+		{0.0005, "0.001"},
+		{-0.0005, "-0.001"},
+		{0.000499999, "0"},
+		{math.Nextafter(0.5, 0) / 1000.0, "0"},
 		{0.005, "0.005"},
 		{-0.125, "-0.125"},
 		{10.01, "10.01"},
+		{10.1, "10.1"},
 		{0.9999, "1"},
+		{-0.9999, "-1"},
+		{42.0, "42"},
+		{-42.0, "-42"},
+		{9e12, "9000000000000"},
+		{-9e12, "-9000000000000"},
+		{9e12 + 1, "9000000000001"},
+		{1e15, "1000000000000000"},
 		{math.Inf(1), "0"},
+		{math.Inf(-1), "0"},
 		{math.NaN(), "0"},
 	}
 	for _, tc := range cases {
@@ -47,10 +61,12 @@ func TestCoordinatesKeepSubpixelPrecisionAndLargeFiniteValues(t *testing.T) {
 			t.Fatalf("AppendF64(%v) = %q, want %q", tc.value, got, tc.want)
 		}
 	}
-	got := string(AppendF64(nil, 1e100))
-	parsed, err := strconv.ParseFloat(got, 64)
-	if err != nil || parsed != 1e100 {
-		t.Fatalf("AppendF64(1e100) = %q (parsed=%v, err=%v)", got, parsed, err)
+	for _, big := range []float64{1e100, -1e100, math.MaxFloat64} {
+		got := string(AppendF64(nil, big))
+		parsed, err := strconv.ParseFloat(got, 64)
+		if err != nil || parsed != big {
+			t.Fatalf("AppendF64(%v) = %q (parsed=%v, err=%v)", big, got, parsed, err)
+		}
 	}
 }
 
@@ -60,6 +76,65 @@ func TestEscapingProducesValidXMLAndPreservesUnicode(t *testing.T) {
 	want := "&lt;&gt;&amp;&quot;&apos;\ufffd\ufffd\ufffd\ufffd&#10;&#13;&#9; 时钟 🌊"
 	if got != want {
 		t.Fatalf("AppendEsc() = %q, want %q", got, want)
+	}
+}
+
+func TestEscapingReplacesInvalidUTF8WithReplacementChar(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"lone_ff", "a\xffb", "a\ufffdb"},
+		{"lone_continuation", "\x80", "\ufffd"},
+		{"truncated_2byte", "hi\xc3", "hi\ufffd"},
+		{"truncated_3byte", "hi\xe2\x82!", "hi\ufffd\ufffd!"},
+		{"overlong_slash", "\xc0\xaf", "\ufffd\ufffd"},
+		{"valid_ufffd_preserved", "ok\ufffdok", "ok\ufffdok"},
+		{"valid_utf8_plus_invalid", "时钟\xff🌊", "时钟\ufffd🌊"},
+	}
+	for _, tc := range cases {
+		got := string(AppendEsc(nil, tc.in))
+		if got != tc.want {
+			t.Errorf("%s: AppendEsc(%x) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestPrettyPrintingVerticalTabNotASCIIWhitespace(t *testing.T) {
+	// Rust u8::is_ascii_whitespace excludes 0x0B (\v), so <text\v> is not
+	// recognized as a preserved <text> tag.
+	src := []byte("<svg><text\v><g/></text\v></svg>")
+	got := string(Prettify(src, 2))
+	want := "<svg>\n  <text\v>\n    <g/>\n  </text\v>\n</svg>\n"
+	if got != want {
+		t.Fatalf("Prettify(\\v) = %q, want %q", got, want)
+	}
+}
+
+func TestScopeHasherBoundaryChunking(t *testing.T) {
+	for _, size := range []int{0, 1, 7, 31, 32, 33, 63, 64, 65, 130} {
+		data := make([]byte, size)
+		for i := range data {
+			data[i] = byte(i*31 + 7)
+		}
+		hFull := NewScopeHasher()
+		hFull.Update(data)
+		want := hFull.Finish()
+
+		for _, chunk := range []int{1, 3, 15, 32, 33} {
+			hSplit := NewScopeHasher()
+			for pos := 0; pos < len(data); pos += chunk {
+				end := pos + chunk
+				if end > len(data) {
+					end = len(data)
+				}
+				hSplit.Update(data[pos:end])
+			}
+			if got := hSplit.Finish(); got != want {
+				t.Fatalf("size=%d chunk=%d: got %q, want %q", size, chunk, got, want)
+			}
+		}
 	}
 }
 

@@ -31,6 +31,11 @@ type Scheme = scheme.Scheme
 var (
 	Light = scheme.Light
 	Dark  = scheme.Dark
+
+	// defaultLight is an immutable snapshot used for default renders so
+	// mutations to exported Light or scheme.Light cannot affect or race
+	// with default renders.
+	defaultLight = scheme.Light
 )
 
 type diagramKind uint8
@@ -65,7 +70,7 @@ func RenderInto(source string, out *[]byte) error {
 // RenderOpts clears *out and writes a light SVG document indented by indent spaces.
 // On error, *out is cleared to an empty slice.
 func RenderOpts(source string, out *[]byte, indent uint8) error {
-	return RenderThemed(source, out, indent, &scheme.Light)
+	return RenderThemed(source, out, indent, &defaultLight)
 }
 
 // RenderThemed clears *out and writes a themed SVG document into it.
@@ -137,35 +142,58 @@ func adjustError(err *errs.Error, base int) *errs.Error {
 	}
 }
 
+func firstInvalidUTF8(s string) int {
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && w == 1 {
+			return i
+		}
+		i += w
+	}
+	return len(s)
+}
+
 // Parse parses any of the four .tgw diagram types without borrowing source.
 // Rendering may still reject out-of-range timing geometry on the first render.
 func Parse(source string) (*Diagram, error) {
+	if !utf8.ValidString(source) {
+		return nil, errs.New(firstInvalidUTF8(source), "input is not valid UTF-8")
+	}
+	// Strip at most one leading UTF-8 BOM for header dispatch, then pass raw
+	// source to each engine parser (which strips at most one BOM itself and
+	// adjusts parse error offsets). This prevents double-BOM stripping on
+	// inputs starting with two BOMs while keeping d.offsetBase for delayed
+	// layout/render errors.
 	normalized, offsetBase := scan.StripBOM(source)
 	if first, ok := scan.FirstCodeLine(normalized); ok {
 		switch {
 		case hasDirectivePrefix(first, "@gtl"):
-			net, err := gtl.Parse(normalized)
+			net, err := gtl.Parse(source)
 			if err != nil {
-				return nil, adjustError(err, offsetBase)
+				return nil, err
 			}
 			return &Diagram{kind: kindGtl, offsetBase: offsetBase, gtlNet: net}, nil
 		case hasDirectivePrefix(first, "@hls"):
-			sched, err := hls.Parse(normalized)
+			sched, err := hls.Parse(source)
 			if err != nil {
-				return nil, adjustError(err, offsetBase)
+				return nil, err
 			}
 			return &Diagram{kind: kindHls, offsetBase: offsetBase, hlsSched: sched}, nil
 		case hasDirectivePrefix(first, "@asm"):
-			chart, err := asm.Parse(normalized)
+			chart, err := asm.Parse(source)
 			if err != nil {
-				return nil, adjustError(err, offsetBase)
+				return nil, err
 			}
 			return &Diagram{kind: kindAsm, offsetBase: offsetBase, asmChart: chart}, nil
 		}
 	}
-	doc, err := wave.Parse(normalized)
+	doc, err := wave.Parse(source)
 	if err != nil {
-		return nil, adjustError(err, offsetBase)
+		return nil, err
 	}
 	return &Diagram{kind: kindWave, offsetBase: offsetBase, waveDoc: doc}, nil
 }
@@ -181,12 +209,12 @@ func (d *Diagram) Render() (string, error) {
 
 // RenderInto replaces *out with a compact light SVG, clearing *out on error.
 func (d *Diagram) RenderInto(out *[]byte) error {
-	return d.RenderThemed(out, 0, &scheme.Light)
+	return d.RenderThemed(out, 0, &defaultLight)
 }
 
 // RenderOpts replaces *out with a light SVG indented by indent spaces, clearing *out on error.
 func (d *Diagram) RenderOpts(out *[]byte, indent uint8) error {
-	return d.RenderThemed(out, indent, &scheme.Light)
+	return d.RenderThemed(out, indent, &defaultLight)
 }
 
 // RenderThemed replaces *out with a themed SVG without re-parsing or re-laying out.
@@ -201,7 +229,7 @@ func (d *Diagram) RenderThemed(out *[]byte, indent uint8, s *Scheme) error {
 		return errs.New(0, "nil diagram")
 	}
 	if s == nil {
-		s = &scheme.Light
+		s = &defaultLight
 	}
 
 	var buf []byte
@@ -219,7 +247,7 @@ func (d *Diagram) RenderThemed(out *[]byte, indent uint8, s *Scheme) error {
 		})
 		if d.waveErr != nil {
 			*out = (*out)[:0]
-			return d.waveErr
+			return adjustError(d.waveErr, 0)
 		}
 		buf, err = wave.WriteThemed(d.waveDoc, d.waveLayout, *out, indent, s)
 		if err != nil {
@@ -253,6 +281,9 @@ func (d *Diagram) RenderThemed(out *[]byte, indent uint8, s *Scheme) error {
 			*out = (*out)[:0]
 			return adjustError(err, d.offsetBase)
 		}
+	default:
+		*out = (*out)[:0]
+		return errs.New(0, "invalid diagram")
 	}
 
 	*out = buf

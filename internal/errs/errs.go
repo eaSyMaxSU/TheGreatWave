@@ -1,7 +1,10 @@
 // Package errs provides structured parse and render errors with byte offsets.
 package errs
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 // Error describes a failure at a byte offset in the input source.
 type Error struct {
@@ -24,5 +27,5 @@ func (e *Error) Error() string {
 	if e == nil {
 		return "<nil>"
 	}
-	return fmt.Sprintf("%s at byte %d", e.Message, e.Offset)
+	return e.Message + " at byte " + strconv.Itoa(e.Offset)
 }

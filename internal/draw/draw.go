@@ -300,11 +300,7 @@ func Wire(out []byte, points []Point, radius int64, stroke string) []byte {
 
 func writeWireSimplified(out []byte, points []Point, radius int64, stroke string) []byte {
 	need := 64 + len(points)*24
-	if cap(out)-len(out) < need {
-		grown := make([]byte, len(out), len(out)+need)
-		copy(grown, out)
-		out = grown
-	}
+	out = slices.Grow(out, need)
 	out = append(out, `<path d="`...)
 	out = appendRounded(out, points, radius)
 	out = append(out, `" fill="none" stroke="`...)
@@ -448,7 +444,7 @@ func cmpPoint(a, b Point) int {
 
 func mergeRuns(runs []axisRun) []axisRun {
 	slices.SortFunc(runs, cmpAxisRun)
-	merged := make([]axisRun, 0, len(runs))
+	merged := runs[:0]
 	for _, run := range runs {
 		if len(merged) > 0 {
 			last := &merged[len(merged)-1]

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"math"
 	"strconv"
+	"unicode/utf8"
 )
 
 const decDigitsLUT = "0001020304050607080910111213141516171819" +
@@ -45,6 +46,17 @@ func AppendU64(buf []byte, n uint64) []byte {
 		h := hi * 2
 		return append(buf, decDigitsLUT[h], decDigitsLUT[h+1], decDigitsLUT[lo], decDigitsLUT[lo+1])
 	}
+	if n < 1_000_000 {
+		q := n / 100
+		lo := int(n%100) * 2
+		hi := int(q / 100)
+		mid := int(q%100) * 2
+		if hi < 10 {
+			return append(buf, '0'+byte(hi), decDigitsLUT[mid], decDigitsLUT[mid+1], decDigitsLUT[lo], decDigitsLUT[lo+1])
+		}
+		h := hi * 2
+		return append(buf, decDigitsLUT[h], decDigitsLUT[h+1], decDigitsLUT[mid], decDigitsLUT[mid+1], decDigitsLUT[lo], decDigitsLUT[lo+1])
+	}
 	var tmp [20]byte
 	i := len(tmp)
 	for n >= 100 {
@@ -68,6 +80,11 @@ func AppendU64(buf []byte, n uint64) []byte {
 
 // AppendF64 appends a finite coordinate with millipixel precision and no negative zero.
 func AppendF64(buf []byte, n float64) []byte {
+	if n >= -9e12 && n <= 9e12 {
+		if iv := int64(n); float64(iv) == n {
+			return AppendI64(buf, iv)
+		}
+	}
 	if math.IsNaN(n) || math.IsInf(n, 0) {
 		return append(buf, '0')
 	}
@@ -102,7 +119,7 @@ func AppendF64(buf []byte, n float64) []byte {
 	return buf
 }
 
-// escClass: 0 = safe byte, 1 = needs XML escape, 2 = 0xEF lead byte (check U+FFFE/U+FFFF).
+// escClass: 0 = safe ASCII byte, 1 = needs XML escape, 2 = non-ASCII byte (validate UTF-8 and replace U+FFFE/U+FFFF).
 var escClass = func() [256]byte {
 	var t [256]byte
 	for i := 0; i < 0x20; i++ {
@@ -113,7 +130,9 @@ var escClass = func() [256]byte {
 	t['>'] = 1
 	t['"'] = 1
 	t['\''] = 1
-	t[0xef] = 2
+	for i := 0x80; i < 256; i++ {
+		t[i] = 2
+	}
 	return t
 }()
 
@@ -132,16 +151,16 @@ func AppendEsc(buf []byte, s string) []byte {
 			continue
 		}
 		if cls == 2 {
-			// U+FFFE = EF BF BE, U+FFFF = EF BF BF
-			if i+2 < n && s[i+1] == 0xbf && (s[i+2] == 0xbe || s[i+2] == 0xbf) {
+			r, w := utf8.DecodeRuneInString(s[i:])
+			if (r == utf8.RuneError && w == 1) || r == 0xfffe || r == 0xffff {
 				if start < i {
 					buf = append(buf, s[start:i]...)
 				}
 				buf = append(buf, replacementUTF8...)
-				i += 3
+				i += w
 				start = i
 			} else {
-				i++
+				i += w
 			}
 			continue
 		}
@@ -180,17 +199,24 @@ func AppendEsc(buf []byte, s string) []byte {
 	return buf
 }
 
+var (
+	commentOpen  = []byte("<!--")
+	commentClose = []byte("-->")
+	cdataOpen    = []byte("<![CDATA[")
+	cdataClose   = []byte("]]>")
+)
+
 func tagEnd(src []byte, start int) int {
 	n := len(src)
 	if start+1 < n && src[start+1] == '!' {
-		if bytes.HasPrefix(src[start:], []byte("<!--")) {
-			if idx := bytes.Index(src[start+4:], []byte("-->")); idx >= 0 {
+		if bytes.HasPrefix(src[start:], commentOpen) {
+			if idx := bytes.Index(src[start+4:], commentClose); idx >= 0 {
 				return start + 4 + idx + 3
 			}
 			return n
 		}
-		if bytes.HasPrefix(src[start:], []byte("<![CDATA[")) {
-			if idx := bytes.Index(src[start+9:], []byte("]]>")); idx >= 0 {
+		if bytes.HasPrefix(src[start:], cdataOpen) {
+			if idx := bytes.Index(src[start+9:], cdataClose); idx >= 0 {
 				return start + 9 + idx + 3
 			}
 			return n
@@ -224,7 +250,7 @@ var spaces64 = [64]byte{
 }
 
 func isASCIIWhitespace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
 }
 
 func isPreservedTextTag(name []byte) bool {
@@ -293,9 +319,10 @@ func Prettify(src []byte, ind uint8) []byte {
 			}
 		} else {
 			start := i
-			i++
-			for i < n && src[i] != '<' {
-				i++
+			if idx := bytes.IndexByte(src[i+1:], '<'); idx >= 0 {
+				i = i + 1 + idx
+			} else {
+				i = n
 			}
 			out = append(out, src[start:i]...)
 		}
@@ -352,6 +379,7 @@ func (h *ScopeHasher) Update(p []byte) {
 	}
 	l0, l1, l2, l3 := h.lanes[0], h.lanes[1], h.lanes[2], h.lanes[3]
 	for len(p) >= 32 {
+		_ = p[31]
 		l0 = (l0 ^ binary.LittleEndian.Uint64(p[0:8])) * scopePrime
 		l1 = (l1 ^ binary.LittleEndian.Uint64(p[8:16])) * scopePrime
 		l2 = (l2 ^ binary.LittleEndian.Uint64(p[16:24])) * scopePrime

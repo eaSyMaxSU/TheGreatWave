@@ -140,4 +140,75 @@ func TestNumberValidation(t *testing.T) {
 	if _, err := Number("1e308", 0, -math.MaxFloat64, math.MaxFloat64); err != nil {
 		t.Fatalf("expected 1e308 valid, got %v", err)
 	}
+	// Subnormal underflow matches Rust f64::from_str (returns 0.0, not error).
+	if v, err := Number("1e-500", 0, -1, 1); err != nil || v != 0 {
+		t.Fatalf("Number(1e-500) = (%v, %v), want (0, nil)", v, err)
+	}
+	if v, err := Number("-1e-500", 0, -1, 1); err != nil || v != 0 {
+		t.Fatalf("Number(-1e-500) = (%v, %v), want (0, nil)", v, err)
+	}
+	if _, err := Number("1e500", 0, -math.MaxFloat64, math.MaxFloat64); err == nil {
+		t.Fatalf("expected overflow 1e500 to fail")
+	}
+	// Range error message must use decimal (not scientific) notation matching Rust Display.
+	if _, err := Number("bad", 0, -1e15, 1e15); err == nil ||
+		err.Message != "expected a finite number between -1000000000000000 and 1000000000000000" {
+		t.Fatalf("unexpected 1e15 range error: %v", err)
+	}
+	if _, err := Number("bad", 0, 0, 1e6); err == nil ||
+		err.Message != "expected a finite number between 0 and 1000000" {
+		t.Fatalf("unexpected 1e6 range error: %v", err)
+	}
+}
+
+func TestTokensVerticalTabAndUnescapedQuotedZeroAlloc(t *testing.T) {
+	// Rust u8::is_ascii_whitespace excludes \v (0x0B), so a\vb stays one token.
+	toks, err := Tokens("a\vb \"plain\" \"esc\\n\"", 0)
+	if err != nil {
+		t.Fatalf("Tokens err: %v", err)
+	}
+	if len(toks) != 3 || toks[0].Text != "a\vb" || toks[0].Quoted {
+		t.Fatalf("toks[0] = %+v, want unquoted a\\vb", toks)
+	}
+	if toks[1].Text != "plain" || !toks[1].Quoted {
+		t.Fatalf("toks[1] = %+v", toks[1])
+	}
+	if toks[2].Text != "esc\n" || !toks[2].Quoted {
+		t.Fatalf("toks[2] = %+v", toks[2])
+	}
+	// Quoted string followed directly by \v is not separated by ASCII whitespace.
+	if _, err := Tokens("\"a\"\vb", 0); err == nil {
+		t.Fatalf("expected error for quoted token followed by \\v")
+	}
+}
+
+func TestSplitCommentSWARPositions(t *testing.T) {
+	// Exercise SWAR 8-byte fast path with #, ', and " at every alignment 0..17.
+	for pos := 0; pos < 18; pos++ {
+		prefix := strings.Repeat("a", pos)
+		code, comment, has, err := SplitComment(prefix+"# note\r\n", 0)
+		if err != nil || !has || code != prefix || comment != "note" {
+			t.Fatalf("pos=%d (#): got (%q, %q, %v, %v)", pos, code, comment, has, err)
+		}
+		line := prefix + `"x # y"` + " # tail\n"
+		code, comment, has, err = SplitComment(line, 0)
+		if err != nil || !has || comment != "tail" || strings.TrimSpace(code) != prefix+`"x # y"` {
+			t.Fatalf("pos=%d (quote): got (%q, %q, %v, %v)", pos, code, comment, has, err)
+		}
+	}
+}
+
+func TestParseEdgeLiteralReplacementCharAndNodeSlotsDebugQuote(t *testing.T) {
+	// Literal U+FFFD is a valid UTF-8 character and valid 2-rune edge endpoint.
+	edge, err := ParseEdge("\ufffda", 0)
+	if err != nil || edge.From != "\ufffd" || edge.Shape != "" || edge.To != "a" {
+		t.Fatalf("ParseEdge(\\ufffda) = (%+v, %v)", edge, err)
+	}
+	// Invalid node name with control chars uses Rust Debug escaping (\0, \u{7}).
+	if _, serr := NodeSlots("[\x00]"); serr == nil || !strings.Contains(serr.Message, `"\0"`) {
+		t.Fatalf("expected Rust \\0 debug format, got %+v", serr)
+	}
+	if _, serr := NodeSlots("[\x07]"); serr == nil || !strings.Contains(serr.Message, `"\u{7}"`) {
+		t.Fatalf("expected Rust \\u{7} debug format, got %+v", serr)
+	}
 }

@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -12,6 +13,11 @@ import (
 
 const (
 	dots8 uint64 = 0x2e2e2e2e2e2e2e2e
+	lo8   uint64 = 0x0101010101010101
+	hi8   uint64 = 0x8080808080808080
+	hash8 uint64 = 0x2323232323232323 // '#'
+	sq8   uint64 = 0x2727272727272727 // '\''
+	dq8   uint64 = 0x2222222222222222 // '"'
 )
 
 // ReadU64LE reads 8 bytes from s starting at i as a little-endian uint64
@@ -68,6 +74,26 @@ func ForEachLineInclusive(s string, fn func(raw string, offset int) *errs.Error)
 	return nil
 }
 
+func trimLeftSpace(s string) string {
+	i := 0
+	for i < len(s) {
+		b := s[i]
+		if b < 0x80 {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v' {
+				i++
+				continue
+			}
+			return s[i:]
+		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
+			return s[i:]
+		}
+		i += w
+	}
+	return ""
+}
+
 // FirstCodeLine returns the first non-empty, non-comment line in source for
 // diagram-type dispatch (@gtl, @hls, @asm, or default wave).
 func FirstCodeLine(source string) (string, bool) {
@@ -82,7 +108,7 @@ func FirstCodeLine(source string) (string, bool) {
 		}
 		at := offset
 		offset += len(raw)
-		trimmed := strings.TrimLeftFunc(raw, unicode.IsSpace)
+		trimmed := trimLeftSpace(raw)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
 			continue
 		}
@@ -110,7 +136,10 @@ func SplitComment(s string, at int) (code string, comment string, hasComment boo
 	found := -1
 	for i+8 <= n {
 		word := ReadU64LE(s, i)
-		if word == dots8 || Is8Digits(word) {
+		x1 := word ^ hash8
+		x2 := word ^ sq8
+		x3 := word ^ dq8
+		if (((x1-lo8)&^x1)|((x2-lo8)&^x2)|((x3-lo8)&^x3))&hi8 == 0 {
 			i += 8
 			continue
 		}
@@ -231,7 +260,7 @@ func RawLines(source string) ([]RawLine, *errs.Error) {
 		for indent < len(code) && (code[indent] == ' ' || code[indent] == '\t') {
 			indent++
 		}
-		trimmedStart := strings.TrimLeftFunc(code, unicode.IsSpace)
+		trimmedStart := trimLeftSpace(code)
 		start := len(code) - len(trimmedStart)
 		lines = append(lines, RawLine{
 			Indent:      indent,
@@ -343,19 +372,27 @@ func Tokens(s string, at int) ([]Token, *errs.Error) {
 		quote := b
 		i++
 		var value strings.Builder
+		hasEscape := false
 		closed := false
 		segStart := i
+		var tokText string
 		for i < n {
 			c := s[i]
 			if c == quote {
-				if segStart < i {
-					value.WriteString(s[segStart:i])
+				if hasEscape {
+					if segStart < i {
+						value.WriteString(s[segStart:i])
+					}
+					tokText = value.String()
+				} else {
+					tokText = s[segStart:i]
 				}
 				i++
 				closed = true
 				break
 			}
 			if c == '\\' {
+				hasEscape = true
 				if segStart < i {
 					value.WriteString(s[segStart:i])
 				}
@@ -408,7 +445,7 @@ func Tokens(s string, at int) ([]Token, *errs.Error) {
 				return nil, errs.New(at+i, "quoted labels must be separated by whitespace")
 			}
 		}
-		result = append(result, Token{Text: value.String(), Quoted: true})
+		result = append(result, Token{Text: tokText, Quoted: true})
 	}
 	return result, nil
 }
@@ -417,16 +454,24 @@ func parseHex4(s string, i *int, at int) (uint32, *errs.Error) {
 	if *i+4 > len(s) {
 		return 0, errs.New(at+*i, "Unicode escapes need four hex digits")
 	}
-	digits := s[*i : *i+4]
+	var val uint32
 	for k := 0; k < 4; k++ {
-		c := digits[k]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		c := s[*i+k]
+		var nibble uint32
+		switch {
+		case c >= '0' && c <= '9':
+			nibble = uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			nibble = uint32(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			nibble = uint32(c-'A') + 10
+		default:
 			return 0, errs.New(at+*i, "Unicode escapes need four hex digits")
 		}
+		val = (val << 4) | nibble
 	}
-	val, _ := strconv.ParseUint(digits, 16, 32)
 	*i += 4
-	return uint32(val), nil
+	return val, nil
 }
 
 func unicodeEscape(s string, i *int, at int) (rune, *errs.Error) {
@@ -468,13 +513,16 @@ func Number(s string, at int, lo, hi float64) (float64, *errs.Error) {
 		}
 	}
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < lo || v > hi {
+	if err != nil && !(errors.Is(err, strconv.ErrRange) && v == 0) {
+		return 0, errs.New(at, formatNumberRangeErr(lo, hi))
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < lo || v > hi {
 		return 0, errs.New(at, formatNumberRangeErr(lo, hi))
 	}
 	return v, nil
 }
 
 func formatNumberRangeErr(lo, hi float64) string {
-	return "expected a finite number between " + strconv.FormatFloat(lo, 'g', -1, 64) +
-		" and " + strconv.FormatFloat(hi, 'g', -1, 64)
+	return "expected a finite number between " + strconv.FormatFloat(lo, 'f', -1, 64) +
+		" and " + strconv.FormatFloat(hi, 'f', -1, 64)
 }

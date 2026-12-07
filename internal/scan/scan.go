@@ -4,7 +4,6 @@
 package scan
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 	"unicode"
@@ -219,7 +218,7 @@ func NodeSlots(node string) ([]Slot, *SlotError) {
 			if !IsWord(name) {
 				return nil, &SlotError{
 					Rel:     start,
-					Message: fmt.Sprintf("node name %s must be letters, digits, or underscore", strconv.Quote(name)),
+					Message: "node name " + formatRustDebug(name) + " must be letters, digits, or underscore",
 				}
 			}
 			slots = append(slots, Slot{Name: name})
@@ -239,6 +238,38 @@ func NodeSlots(node string) ([]Slot, *SlotError) {
 		rel += width
 	}
 	return slots, nil
+}
+
+func formatRustDebug(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\t':
+			b.WriteString(`\t`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case 0:
+			b.WriteString(`\0`)
+		default:
+			if unicode.IsPrint(r) {
+				b.WriteRune(r)
+			} else {
+				b.WriteString(`\u{`)
+				b.WriteString(strconv.FormatInt(int64(r), 16))
+				b.WriteByte('}')
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // IsWord reports whether name is non-empty and consists solely of letters,
@@ -304,10 +335,10 @@ func ParseEdge(text string, offset int) (Edge, *errs.Error) {
 func edgeLabel(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if len(raw) >= 2 {
-		quote, quoteLen := utf8.DecodeRuneInString(raw)
-		if (quote == '"' || quote == '\'') && strings.HasSuffix(raw, raw[:quoteLen]) && len(raw) >= 2*quoteLen {
-			inner := raw[quoteLen : len(raw)-quoteLen]
-			if !strings.ContainsRune(inner, quote) {
+		quote := raw[0]
+		if (quote == '"' || quote == '\'') && raw[len(raw)-1] == quote {
+			inner := raw[1 : len(raw)-1]
+			if strings.IndexByte(inner, quote) < 0 {
 				return inner
 			}
 		}
@@ -349,15 +380,12 @@ func splitConnector(head string) (from, shape, to, errMsg string) {
 		return head[:bestAt], bestShape, head[bestAt+len(bestShape):], ""
 	}
 	r1, w1 := utf8.DecodeRuneInString(head)
-	if r1 != utf8.RuneError && w1 < len(head) {
-		_, w2 := utf8.DecodeRuneInString(head[w1:])
-		if w1+w2 == len(head) {
+	if w1 > 0 && !(r1 == utf8.RuneError && w1 == 1) && w1 < len(head) {
+		r2, w2 := utf8.DecodeRuneInString(head[w1:])
+		if !(r2 == utf8.RuneError && w2 == 1) && w1+w2 == len(head) {
 			return head[:w1], "", head[w1:], ""
 		}
 	}
-	return "", "", "", fmt.Sprintf(
-		"unknown connector in `%s`; expected a name, one of %s, and a name",
-		head,
-		strings.Join(EdgeShapes, " "),
-	)
+	return "", "", "", "unknown connector in `" + head + "`; expected a name, one of " +
+		strings.Join(EdgeShapes, " ") + ", and a name"
 }

@@ -62,4 +62,12 @@ func TestBusAndMark(t *testing.T) {
 	if custom.Paper != "#fafafa" || Light.Paper != "#fff" {
 		t.Fatalf("custom scheme copy mutated Light")
 	}
+
+	var nilScheme *Scheme
+	if got := nilScheme.Bus(3); got != Light.Bus3 {
+		t.Fatalf("nil.Bus(3) = %q, want %q", got, Light.Bus3)
+	}
+	if got := nilScheme.Mark('2'); got != Light.Mark2 {
+		t.Fatalf("nil.Mark('2') = %q, want %q", got, Light.Mark2)
+	}
 }

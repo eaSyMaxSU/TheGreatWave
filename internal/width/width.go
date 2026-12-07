@@ -109,7 +109,7 @@ func advance(c rune) uint16 {
 		return 100
 	case code >= 0x30 && code <= 0x39:
 		return 640
-	case int(code) < len(widths):
+	case code < uint32(len(widths)):
 		return widths[code]
 	case isEmoji(code):
 		return 1100
