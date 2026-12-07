@@ -1,9 +1,6 @@
 package asm
 
 import (
-	"strconv"
-	"strings"
-
 	"github.com/eaSyMaxSU/TheGreatWave/internal/draw"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/svgw"
@@ -29,18 +26,18 @@ func Write(chart *Chart, scene *Scene, out []byte, indent uint8, s *scheme.Schem
 	if states == 1 {
 		noun = "state"
 	}
-	var desc strings.Builder
-	desc.WriteString(strconv.Itoa(states))
-	desc.WriteByte(' ')
-	desc.WriteString(noun)
+	var descArr [256]byte
+	descBuf := svgw.AppendI64(descArr[:0], int64(states))
+	descBuf = append(descBuf, ' ')
+	descBuf = append(descBuf, noun...)
 	for _, state := range chart.States {
-		desc.WriteString("; ")
-		desc.WriteString(state.Name)
+		descBuf = append(descBuf, "; "...)
+		descBuf = append(descBuf, state.Name...)
 	}
 
 	need := 1024 + len(scene.Nodes)*640 + len(scene.Paths)*140 + len(scene.Digits)*96
 	out = out[:0]
-	if cap(out) < need {
+	if cap(out) == 0 {
 		out = make([]byte, 0, need)
 	}
 
@@ -56,11 +53,12 @@ func Write(chart *Chart, scene *Scene, out []byte, indent uint8, s *scheme.Schem
 		margin,
 		draw.Point{X: scene.Width, Y: scene.Height},
 		title,
-		desc.String(),
+		string(descBuf),
 		s,
 	)
 
-	var trimBuf []draw.Point
+	var trimArr [16]draw.Point
+	trimBuf := trimArr[:0]
 	for _, p := range scene.Paths {
 		if p.Arrow {
 			trimBuf = trimmedInto(p.Points, trimBuf)
@@ -167,16 +165,10 @@ func writeShape(out []byte, node Node, s *scheme.Scheme) []byte {
 		out = append(out, `" fill="`...)
 		out = append(out, s.Shadow...)
 		out = append(out, `" fill-opacity="0.12"/>`...)
-		out = draw.Polygon(
-			out,
-			[]draw.Point{{X: cx, Y: y}, {X: x + w, Y: cy}, {X: cx, Y: y + h}, {X: x, Y: cy}},
-			s.DivInk,
-		)
-		out = draw.Polygon(
-			out,
-			[]draw.Point{{X: cx, Y: y + 2}, {X: x + w - 3, Y: cy}, {X: cx, Y: y + h - 2}, {X: x + 3, Y: cy}},
-			s.DivFill,
-		)
+		pts1 := [4]draw.Point{{X: cx, Y: y}, {X: x + w, Y: cy}, {X: cx, Y: y + h}, {X: x, Y: cy}}
+		out = draw.Polygon(out, pts1[:], s.DivInk)
+		pts2 := [4]draw.Point{{X: cx, Y: y + 2}, {X: x + w - 3, Y: cy}, {X: cx, Y: y + h - 2}, {X: x + 3, Y: cy}}
+		out = draw.Polygon(out, pts2[:], s.DivFill)
 	}
 	return out
 }

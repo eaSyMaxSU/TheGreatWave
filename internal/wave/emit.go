@@ -27,6 +27,10 @@ type Layout struct {
 	nodeOrigins [][]nodeOrigin
 	nodeSymbols []int
 	nodeSlots   [][]scan.Slot
+	clocks      []clockKey
+	hatch       bool
+	hasNodes    bool
+	estTotal    int
 	xmax        float64
 	xg          float64
 	width       float64
@@ -51,12 +55,13 @@ func computeLayout(doc *Doc) (*Layout, *errs.Error) {
 		switch lane.Body.Kind {
 		case scan.BodyWave:
 			var err *errs.Error
-			w, err = compileWindow(
+			w, err = compileWindowWithMarkers(
 				lane.Body.Text,
 				lane.Period,
 				doc.HScale,
 				lane.Phase*2.0+float64(doc.XMin),
 				winWidth,
+				len(lane.Data) > 0,
 			)
 			if err != nil {
 				return nil, err
@@ -150,11 +155,34 @@ func computeLayout(doc *Doc) (*Layout, *errs.Error) {
 	yhead := 12 + yh0 + yh1
 	totalHeight := max(gy+yhead+yf0+yf1+12, 24)
 
+	var clocks []clockKey
+	hatch := false
+	hasNodes := false
+	estBody := 512
+	for idx := range doc.Lanes {
+		estBody += 256
+		if nodeSlotsPerLane[idx] != nil {
+			hasNodes = true
+		}
+		w := waves[idx]
+		if w != nil {
+			estBody += len(w.pats)*384 + len(w.markers)*80
+			dx := fracDX(doc.Lanes[idx].Phase, doc.XMin)
+			end := w.skip + int64(math.Max(math.Ceil((plotWidth-dx)/float64(scan.XS)), 0.0))
+			collectWaveDefs(w.pats, w.skip, end, &hatch, &clocks)
+		}
+	}
+	estTotal := 2048 + len(doc.Lanes)*16 + len(clocks)*256 + estBody + len(doc.Groups)*192 + 512
+
 	return &Layout{
 		waves:       waves,
 		nodeOrigins: nodeOrigins,
 		nodeSymbols: nodeSymbols,
 		nodeSlots:   nodeSlotsPerLane,
+		clocks:      clocks,
+		hatch:       hatch,
+		hasNodes:    hasNodes,
+		estTotal:    estTotal,
 		xmax:        xmax,
 		xg:          xg,
 		width:       totalWidth,
@@ -165,26 +193,184 @@ func computeLayout(doc *Doc) (*Layout, *errs.Error) {
 	}, nil
 }
 
+func codeNeedsHatch(c code) bool {
+	if c.kind == codeX {
+		return true
+	}
+	if c.kind == codeSoft {
+		return getEndKind(c.a).kind == endX || getEndKind(c.b).kind == endX
+	}
+	return false
+}
+
+func collectWaveDefs(pats []pat, skip, end int64, hatch *bool, clocks *[]clockKey) {
+	if end <= skip {
+		return
+	}
+	for i := range pats {
+		p := &pats[i]
+		if p.at >= end {
+			break
+		}
+		switch p.kind {
+		case patFill:
+			lo := max(p.at, skip)
+			hi := min(p.at+p.extra, end)
+			if lo < hi && codeNeedsHatch(p.s0) {
+				*hatch = true
+			}
+		case patLead:
+			if p.at >= skip && codeNeedsHatch(p.s0) {
+				*hatch = true
+			}
+			if p.extra > 0 {
+				start := p.at + 1
+				lo := max(start, skip)
+				hi := min(start+p.extra, end)
+				if lo < hi && codeNeedsHatch(p.s1) {
+					*hatch = true
+				}
+			}
+		case patClock:
+			period := 2 * (p.extra + 1)
+			total := p.times * period
+			hi := min(p.at+total, end)
+			lo := max(p.at, skip)
+			if lo < hi && total > 0 {
+				key := clockKey{s0: p.s0, s1: p.s1, s2: p.s2, s3: p.s3, extra: p.extra}
+				found := false
+				for j := range *clocks {
+					if (*clocks)[j] == key {
+						found = true
+						break
+					}
+				}
+				if !found {
+					*clocks = append(*clocks, key)
+				}
+				if p.at+total <= end && codeNeedsHatch(p.s3) {
+					*hatch = true
+				}
+			}
+		}
+	}
+}
+
 func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.Scheme) ([]byte, *errs.Error) {
 	n := int64(len(doc.Lanes))
 	gy := n * scan.YO
 	plotWidth := layout.xmax * float64(scan.XS)
 
-	estBody := 512
-	for _, w := range layout.waves {
-		estBody += 256
-		if w != nil {
-			estBody += len(w.pats)*384 + len(w.markers)*80
-		}
+	out = out[:0]
+	if cap(out) == 0 {
+		out = make([]byte, 0, layout.estTotal)
 	}
-	paint := newWavePaint(s, estBody)
-	var events []evPoint
+
+	var stackOffsets [64]int
+	offsets := stackOffsets[:0]
 
 	var grid gridSpec
 	hasGrid := false
 	if doc.Marks && gy > 0 {
 		grid, hasGrid = gridGeom(doc.HScale, layout.xmax, gy)
 	}
+
+	out = append(out, `<svg xmlns="http://www.w3.org/2000/svg" class="tgw" role="img" aria-labelledby="`...)
+	offsets = append(offsets, len(out))
+	out = append(out, `diagram-title" width="`...)
+	out = svgw.AppendF64(out, layout.width)
+	out = append(out, `" height="`...)
+	out = svgw.AppendI64(out, layout.height)
+	out = append(out, `" viewBox="0 0 `...)
+	out = svgw.AppendF64(out, layout.width)
+	out = append(out, ' ')
+	out = svgw.AppendI64(out, layout.height)
+	out = append(out, `" overflow="hidden" font-family="Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" fill="`...)
+	out = append(out, s.Text...)
+	out = append(out, `" stroke-linejoin="round"><title id="`...)
+	offsets = append(offsets, len(out))
+	out = append(out, `diagram-title">`...)
+	if doc.Head.HasText {
+		out = svgw.AppendEsc(out, doc.Head.Text)
+	} else {
+		out = append(out, `Signal timing diagram`...)
+	}
+	out = append(out, `</title><desc>`...)
+	out = svgw.AppendI64(out, n)
+	out = append(out, ` signal lanes`...)
+	for i := range doc.Lanes {
+		if doc.Lanes[i].Name != "" {
+			out = append(out, `; `...)
+			out = svgw.AppendEsc(out, doc.Lanes[i].Name)
+		}
+	}
+	out = append(out, `</desc><defs>`...)
+	if len(doc.Edges) > 0 {
+		out, offsets = writeMarkers(out, offsets, s)
+	}
+	if layout.hatch {
+		out = append(out, `<pattern id="`...)
+		offsets = append(offsets, len(out))
+		out = append(out, `xh" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="`...)
+		out = append(out, s.HatchFill...)
+		out = append(out, `"/><path d="M-1,1 L1,-1 M0,6 L6,0 M5,7 L7,5" fill="none" stroke="`...)
+		out = append(out, s.HatchLine...)
+		out = append(out, `" stroke-width="0.7"/></pattern>`...)
+	}
+	for i, key := range layout.clocks {
+		offsets = append(offsets, len(out)+len(`<pattern id="`))
+		out = writeClockPattern(out, i, key, s.Ink)
+	}
+	out, offsets = clipRect(out, offsets, "lane-clip", -4.0, -4.0, plotWidth+4.5, float64(scan.YS)+8.0)
+	out, offsets = clipRect(out, offsets, "lane-crop", 0.0, -4.0, plotWidth+0.5, float64(scan.YS)+8.0)
+	leftClip := -4.0
+	if doc.XMin > 0 {
+		leftClip = 0.0
+	}
+	out, offsets = clipRect(out, offsets, "plot-clip", leftClip, -4.0, plotWidth-leftClip+0.5, float64(gy)+8.0)
+	if hasGrid {
+		out = append(out, `<pattern id="`...)
+		offsets = append(offsets, len(out))
+		out = append(out, `gd" width="`...)
+		out = svgw.AppendI64(out, grid.step)
+		out = append(out, `" height="`...)
+		out = svgw.AppendI64(out, grid.height)
+		out = append(out, `" patternUnits="userSpaceOnUse"><path d="M0.5,0 V`...)
+		out = svgw.AppendI64(out, grid.height)
+		out = append(out, `" fill="none" stroke="`...)
+		out = append(out, s.Grid...)
+		out = append(out, `" stroke-width="1" stroke-dasharray="2,4"/></pattern>`...)
+	}
+	out = append(out, `</defs><rect width="`...)
+	out = svgw.AppendF64(out, layout.width)
+	out = append(out, `" height="`...)
+	out = svgw.AppendI64(out, layout.height)
+	out = append(out, `" fill="`...)
+	out = append(out, s.Paper...)
+	out = append(out, `"/><g transform="translate(`...)
+	out = svgw.AppendF64(out, layout.xg+0.5)
+	out = append(out, ',')
+	out = svgw.AppendF64(out, float64(layout.yhead)+0.5)
+	out = append(out, `)">`...)
+	if hasGrid {
+		out = append(out, `<rect x="0" y="0" width="`...)
+		out = svgw.AppendF64(out, grid.width)
+		out = append(out, `" height="`...)
+		out = svgw.AppendI64(out, grid.height)
+		out = append(out, `" fill="url(#`...)
+		offsets = append(offsets, len(out))
+		out = append(out, `gd)" stroke="none"/>`...)
+	}
+
+	paint := wavePaint{
+		body:    out,
+		offsets: offsets,
+		clocks:  layout.clocks,
+		hatch:   layout.hatch,
+		scheme:  s,
+	}
+	var stackEvents [8]evPoint
+	events := stackEvents[:0]
 
 	for idx := range doc.Lanes {
 		lane := &doc.Lanes[idx]
@@ -341,131 +527,24 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 	paint.body = writeCaption(paint.body, &doc.Head, true, layout.xmax, gy, layout.yh0, doc.HScale, s)
 	paint.body = writeCaption(paint.body, &doc.Foot, false, layout.xmax, gy, layout.yf0, doc.HScale, s)
 
-	header := make([]byte, 0, 2048+len(doc.Lanes)*16+len(paint.clocks)*256)
-	headerOffsets := make([]int, 0, 12+len(paint.clocks))
-
-	header = append(header, `<svg xmlns="http://www.w3.org/2000/svg" class="tgw" role="img" aria-labelledby="`...)
-	headerOffsets = append(headerOffsets, len(header))
-	header = append(header, `diagram-title" width="`...)
-	header = svgw.AppendF64(header, layout.width)
-	header = append(header, `" height="`...)
-	header = svgw.AppendI64(header, layout.height)
-	header = append(header, `" viewBox="0 0 `...)
-	header = svgw.AppendF64(header, layout.width)
-	header = append(header, ' ')
-	header = svgw.AppendI64(header, layout.height)
-	header = append(header, `" overflow="hidden" font-family="Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" fill="`...)
-	header = append(header, s.Text...)
-	header = append(header, `" stroke-linejoin="round"><title id="`...)
-	headerOffsets = append(headerOffsets, len(header))
-	header = append(header, `diagram-title">`...)
-	if doc.Head.HasText {
-		header = svgw.AppendEsc(header, doc.Head.Text)
-	} else {
-		header = append(header, `Signal timing diagram`...)
-	}
-	header = append(header, `</title><desc>`...)
-	header = svgw.AppendI64(header, n)
-	header = append(header, ` signal lanes`...)
-	for i := range doc.Lanes {
-		if doc.Lanes[i].Name != "" {
-			header = append(header, `; `...)
-			header = svgw.AppendEsc(header, doc.Lanes[i].Name)
-		}
-	}
-	header = append(header, `</desc><defs>`...)
-	if len(doc.Edges) > 0 {
-		header = writeMarkers(header, &headerOffsets, s)
-	}
-	if paint.hatch {
-		header = append(header, `<pattern id="`...)
-		headerOffsets = append(headerOffsets, len(header))
-		header = append(header, `xh" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="`...)
-		header = append(header, s.HatchFill...)
-		header = append(header, `"/><path d="M-1,1 L1,-1 M0,6 L6,0 M5,7 L7,5" fill="none" stroke="`...)
-		header = append(header, s.HatchLine...)
-		header = append(header, `" stroke-width="0.7"/></pattern>`...)
-	}
-	for i, key := range paint.clocks {
-		headerOffsets = append(headerOffsets, len(header)+len(`<pattern id="`))
-		header = writeClockPattern(header, i, key, s.Ink)
-	}
-	header = clipRect(header, &headerOffsets, "lane-clip", -4.0, -4.0, plotWidth+4.5, float64(scan.YS)+8.0)
-	header = clipRect(header, &headerOffsets, "lane-crop", 0.0, -4.0, plotWidth+0.5, float64(scan.YS)+8.0)
-	leftClip := -4.0
-	if doc.XMin > 0 {
-		leftClip = 0.0
-	}
-	header = clipRect(header, &headerOffsets, "plot-clip", leftClip, -4.0, plotWidth-leftClip+0.5, float64(gy)+8.0)
-	if hasGrid {
-		header = append(header, `<pattern id="`...)
-		headerOffsets = append(headerOffsets, len(header))
-		header = append(header, `gd" width="`...)
-		header = svgw.AppendI64(header, grid.step)
-		header = append(header, `" height="`...)
-		header = svgw.AppendI64(header, grid.height)
-		header = append(header, `" patternUnits="userSpaceOnUse"><path d="M0.5,0 V`...)
-		header = svgw.AppendI64(header, grid.height)
-		header = append(header, `" fill="none" stroke="`...)
-		header = append(header, s.Grid...)
-		header = append(header, `" stroke-width="1" stroke-dasharray="2,4"/></pattern>`...)
-	}
-	header = append(header, `</defs><rect width="`...)
-	header = svgw.AppendF64(header, layout.width)
-	header = append(header, `" height="`...)
-	header = svgw.AppendI64(header, layout.height)
-	header = append(header, `" fill="`...)
-	header = append(header, s.Paper...)
-	header = append(header, `"/><g transform="translate(`...)
-	header = svgw.AppendF64(header, layout.xg+0.5)
-	header = append(header, ',')
-	header = svgw.AppendF64(header, float64(layout.yhead)+0.5)
-	header = append(header, `)">`...)
-	if hasGrid {
-		header = append(header, `<rect x="0" y="0" width="`...)
-		header = svgw.AppendF64(header, grid.width)
-		header = append(header, `" height="`...)
-		header = svgw.AppendI64(header, grid.height)
-		header = append(header, `" fill="url(#`...)
-		headerOffsets = append(headerOffsets, len(header))
-		header = append(header, `gd)" stroke="none"/>`...)
-	}
-
-	var suffix []byte
-	const emptySuffix = `</g><g></g></svg>`
 	if len(doc.Groups) == 0 {
-		suffix = []byte(emptySuffix)
+		paint.body = append(paint.body, `</g><g></g></svg>`...)
 	} else {
-		suffix = make([]byte, 0, 16+len(doc.Groups)*192)
-		suffix = append(suffix, `</g>`...)
-		suffix = writeGroups(suffix, doc, layout.yhead, s)
-		suffix = append(suffix, `</svg>`...)
+		paint.body = append(paint.body, `</g>`...)
+		paint.body = writeGroups(paint.body, doc, layout.yhead, s)
+		paint.body = append(paint.body, `</svg>`...)
 	}
 
-	hasher := svgw.NewScopeHasher()
-	hasher.Update(header)
-	hasher.Update(paint.body)
-	hasher.Update(suffix)
-	prefix := hasher.Finish()
-
-	totalLen := len(header) + len(paint.body) + len(suffix) +
-		(len(headerOffsets)+len(paint.urlOffsets))*len(prefix)
-	if cap(out) < totalLen {
-		out = make([]byte, 0, totalLen)
-	}
-	out = copyWithPrefix(out, header, headerOffsets, prefix[:])
-	out = copyWithPrefix(out, paint.body, paint.urlOffsets, prefix[:])
-	out = append(out, suffix...)
-
+	out = svgw.ScopeFixedIDs(paint.body, paint.offsets)
 	if indent > 0 {
 		return svgw.Prettify(out, indent), nil
 	}
 	return out, nil
 }
 
-func clipRect(out []byte, offsets *[]int, id string, x, y, w, h float64) []byte {
+func clipRect(out []byte, offsets []int, id string, x, y, w, h float64) ([]byte, []int) {
 	out = append(out, `<clipPath id="`...)
-	*offsets = append(*offsets, len(out))
+	offsets = append(offsets, len(out))
 	out = append(out, id...)
 	out = append(out, `" clipPathUnits="userSpaceOnUse"><rect x="`...)
 	out = svgw.AppendF64(out, x)
@@ -475,17 +554,7 @@ func clipRect(out []byte, offsets *[]int, id string, x, y, w, h float64) []byte 
 	out = svgw.AppendF64(out, math.Max(w, 0.0))
 	out = append(out, `" height="`...)
 	out = svgw.AppendF64(out, math.Max(h, 0.0))
-	return append(out, `"/></clipPath>`...)
-}
-
-func copyWithPrefix(out, src []byte, offsets []int, prefix []byte) []byte {
-	prev := 0
-	for _, at := range offsets {
-		out = append(out, src[prev:at]...)
-		out = append(out, prefix...)
-		prev = at
-	}
-	return append(out, src[prev:]...)
+	return append(out, `"/></clipPath>`...), offsets
 }
 
 func capMargins(c *scan.Cap) (int64, int64) {
@@ -523,20 +592,20 @@ func gridGeom(hscale int32, xmax float64, gy int64) (gridSpec, bool) {
 	}, true
 }
 
-func writeMarkers(body []byte, offsets *[]int, s *scheme.Scheme) []byte {
+func writeMarkers(body []byte, offsets []int, s *scheme.Scheme) ([]byte, []int) {
 	body = append(body, `<marker id="`...)
-	*offsets = append(*offsets, len(body))
+	offsets = append(offsets, len(body))
 	body = append(body, `arrowhead" viewBox="0 -4 11 8" refX="11" refY="0" markerWidth="8" markerHeight="6" orient="auto" markerUnits="strokeWidth"><path d="M0,-4 L11,0 L0,4 Z" fill="`...)
 	body = append(body, s.Bracket...)
 	body = append(body, `"/></marker><marker id="`...)
-	*offsets = append(*offsets, len(body))
+	offsets = append(offsets, len(body))
 	body = append(body, `arrowtail" viewBox="-11 -4 11 8" refX="-11" refY="0" markerWidth="8" markerHeight="6" orient="auto" markerUnits="strokeWidth"><path d="M0,-4 L-11,0 L0,4 Z" fill="`...)
 	body = append(body, s.Bracket...)
 	body = append(body, `"/></marker><marker id="`...)
-	*offsets = append(*offsets, len(body))
+	offsets = append(offsets, len(body))
 	body = append(body, `tee" viewBox="0 0 2 6" refX="1" refY="3" markerWidth="2" markerHeight="6" orient="auto"><path d="M1,0 L1,6" stroke="`...)
 	body = append(body, s.Bracket...)
-	return append(body, `" stroke-width="2"/></marker>`...)
+	return append(body, `" stroke-width="2"/></marker>`...), offsets
 }
 
 func drawGap(body []byte, x float64, s *scheme.Scheme) []byte {

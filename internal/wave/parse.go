@@ -1,7 +1,6 @@
 package wave
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math"
 	"strconv"
@@ -661,10 +660,7 @@ func validateWaveBytes(full string, waveAt int, quoted bool) (bool, *errs.Error)
 	i := 0
 	n := len(full)
 	for i+8 <= n {
-		word := binary.LittleEndian.Uint64([]byte{
-			full[i], full[i+1], full[i+2], full[i+3],
-			full[i+4], full[i+5], full[i+6], full[i+7],
-		})
+		word := scan.ReadU64LE(full, i)
 		if word == dots8 || scan.Is8Digits(word) {
 			i += 8
 			continue
@@ -741,10 +737,7 @@ func findOutsideSemi(s string) int {
 	i := 0
 	for i < n {
 		if quote == 0 && i+8 <= n {
-			word := binary.LittleEndian.Uint64([]byte{
-				s[i], s[i+1], s[i+2], s[i+3],
-				s[i+4], s[i+5], s[i+6], s[i+7],
-			})
+			word := scan.ReadU64LE(s, i)
 			if word == dots8 || scan.Is8Digits(word) {
 				i += 8
 				continue
@@ -778,10 +771,7 @@ func findOutsideArrowOrSemi(s string) (arrow, semi int) {
 	i := 0
 	for i < n {
 		if quote == 0 && i+8 <= n {
-			word := binary.LittleEndian.Uint64([]byte{
-				s[i], s[i+1], s[i+2], s[i+3],
-				s[i+4], s[i+5], s[i+6], s[i+7],
-			})
+			word := scan.ReadU64LE(s, i)
 			if word == dots8 || scan.Is8Digits(word) {
 				i += 8
 				continue

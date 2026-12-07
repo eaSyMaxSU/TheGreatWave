@@ -44,6 +44,52 @@ func refStemFor(rel string) string {
 	return strings.TrimSuffix(filepath.ToSlash(rel), ".tgw")
 }
 
+func TestCheckedInSnapshotsParity(t *testing.T) {
+	snapshots := []string{
+		"step4", "arcs", "arcs1", "clocks", "gaps", "bundles", "marks", "precision",
+		"alphabet", "ticks", "spans", "markup", "unicode", "crop", "paths", "empty",
+		"groups", "names", "asm",
+	}
+	for _, name := range snapshots {
+		t.Run("fixtures/"+name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("tests", "fixtures", name+".tgw"))
+			if err != nil {
+				t.Fatalf("read fixture: %v", err)
+			}
+			want, err := os.ReadFile(filepath.Join("tests", "fixtures", name+".svg"))
+			if err != nil {
+				t.Fatalf("read snapshot: %v", err)
+			}
+			got, err := tgw.Render(string(raw))
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			if got != strings.TrimSuffix(string(want), "\n") {
+				t.Fatalf("snapshot %s mismatch", name)
+			}
+		})
+	}
+	for _, name := range []string{"transfer", "asm", "hls", "gtl"} {
+		t.Run("examples/"+name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("examples", name+".tgw"))
+			if err != nil {
+				t.Fatalf("read example: %v", err)
+			}
+			want, err := os.ReadFile(filepath.Join("examples", name+".svg"))
+			if err != nil {
+				t.Fatalf("read example snapshot: %v", err)
+			}
+			got, err := tgw.Render(string(raw))
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			if got != strings.TrimSuffix(string(want), "\n") {
+				t.Fatalf("example snapshot %s mismatch", name)
+			}
+		})
+	}
+}
+
 func TestAll75FixturesAndExamplesParityThroughRootAPI(t *testing.T) {
 	if _, err := os.Stat(refOutRoot); err != nil {
 		t.Skipf("reference output dir unavailable: %v", err)

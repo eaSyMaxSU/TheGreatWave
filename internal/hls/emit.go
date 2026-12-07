@@ -1,8 +1,6 @@
 package hls
 
 import (
-	"fmt"
-
 	"github.com/eaSyMaxSU/TheGreatWave/internal/draw"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/svgw"
@@ -29,11 +27,18 @@ func Write(schedule *Schedule, scene *Scene, out []byte, indent uint8, s *scheme
 	if ops == 1 {
 		opWord = "operator"
 	}
-	desc := fmt.Sprintf("%d %s, %d %s", cycles, cycleWord, ops, opWord)
+	var descArr [64]byte
+	descBuf := svgw.AppendU64(descArr[:0], uint64(cycles))
+	descBuf = append(descBuf, ' ')
+	descBuf = append(descBuf, cycleWord...)
+	descBuf = append(descBuf, ", "...)
+	descBuf = svgw.AppendI64(descBuf, int64(ops))
+	descBuf = append(descBuf, ' ')
+	descBuf = append(descBuf, opWord...)
 
 	need := 1024 + len(scene.Bands)*640 + len(scene.Units)*900 + len(scene.Wires)*200 + len(scene.Registers)*180
 	out = out[:0]
-	if cap(out) < need {
+	if cap(out) == 0 {
 		out = make([]byte, 0, need)
 	}
 
@@ -50,7 +55,7 @@ func Write(schedule *Schedule, scene *Scene, out []byte, indent uint8, s *scheme
 		margin,
 		draw.Point{X: scene.Width, Y: scene.Height},
 		title,
-		desc,
+		string(descBuf),
 		s,
 	)
 	out = paint(scene, out, s)
@@ -110,7 +115,8 @@ func paint(scene *Scene, out []byte, s *scheme.Scheme) []byte {
 		}
 	}
 
-	numBuf := make([]byte, 0, 24)
+	var numArr [32]byte
+	numBuf := numArr[:0]
 	for _, band := range scene.Bands {
 		out = cycleBadge(out, band.Cycle, band.Row, s, &numBuf)
 		for index, kind := range usageKinds {
@@ -138,12 +144,8 @@ func paint(scene *Scene, out []byte, s *scheme.Scheme) []byte {
 		out = draw.Wire(out, wire.Points, 5, inkColor(wire.Kind, s))
 	}
 	for _, tag := range scene.Tags {
-		out = draw.Wire(
-			out,
-			[]draw.Point{{X: tag.X, Y: tag.Y - 2}, {X: tag.X, Y: tag.Y + 7}},
-			0,
-			inkColor(tag.Kind, s),
-		)
+		tagPts := [2]draw.Point{{X: tag.X, Y: tag.Y - 2}, {X: tag.X, Y: tag.Y + 7}}
+		out = draw.Wire(out, tagPts[:], 0, inkColor(tag.Kind, s))
 	}
 	for _, mark := range scene.Registers {
 		out = draw.Framed(out, mark.X-4, mark.Y-3, 8, 8, 2, inkColor(mark.Kind, s), s.Paper)

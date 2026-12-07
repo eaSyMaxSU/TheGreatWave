@@ -55,6 +55,9 @@ func formatString(source string) (string, *errs.Error) {
 }
 
 func TestReferenceOutputParity(t *testing.T) {
+	if _, err := os.Stat(refOutRoot); err != nil {
+		t.Skipf("reference output directory %s not accessible: %v", refOutRoot, err)
+	}
 	root := repoRoot(t)
 
 	type fixtureCase struct {

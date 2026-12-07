@@ -18,27 +18,17 @@ type clockKey struct {
 
 type wavePaint struct {
 	body           []byte
-	urlOffsets     []int
+	offsets        []int
 	clocks         []clockKey
 	hatch          bool
 	scheme         *scheme.Scheme
-	pending        []byte
 	hasPendingDash bool
 	pendingDash    bool
 }
 
-func newWavePaint(s *scheme.Scheme, bodyCap int) wavePaint {
-	return wavePaint{
-		body:       make([]byte, 0, bodyCap),
-		urlOffsets: make([]int, 0, 8),
-		scheme:     s,
-		pending:    make([]byte, 0, 128),
-	}
-}
-
 func (p *wavePaint) pushURLRef(prefix, id string) {
 	p.body = append(p.body, prefix...)
-	p.urlOffsets = append(p.urlOffsets, len(p.body))
+	p.offsets = append(p.offsets, len(p.body))
 	p.body = append(p.body, id...)
 }
 
@@ -46,27 +36,22 @@ func (p *wavePaint) flushPending() {
 	if !p.hasPendingDash {
 		return
 	}
-	dash := p.pendingDash
 	p.hasPendingDash = false
-	if len(p.pending) == 0 {
-		return
-	}
-	p.body = append(p.body, `<path d="`...)
-	p.body = append(p.body, p.pending...)
-	p.pending = p.pending[:0]
 	p.body = append(p.body, '"')
-	if dash {
+	if p.pendingDash {
 		p.body = append(p.body, ` stroke-dasharray="1,3"`...)
 	}
 	p.body = append(p.body, `/>`...)
 }
 
 func (p *wavePaint) startStroke(dash bool) {
-	if !p.hasPendingDash || p.pendingDash != dash {
-		p.flushPending()
-		p.hasPendingDash = true
-		p.pendingDash = dash
+	if p.hasPendingDash && p.pendingDash == dash {
+		return
 	}
+	p.flushPending()
+	p.hasPendingDash = true
+	p.pendingDash = dash
+	p.body = append(p.body, `<path d="`...)
 }
 
 func paintWave(paint *wavePaint, pats []pat, skip, end int64) {
@@ -160,7 +145,7 @@ func drawClock(paint *wavePaint, at int64, s0, s1, s2, s3 code, extra, times, sk
 	paint.body = append(paint.body, `" height="`...)
 	paint.body = svgw.AppendI64(paint.body, scan.YS+4)
 	paint.body = append(paint.body, `" fill="url(#`...)
-	paint.urlOffsets = append(paint.urlOffsets, len(paint.body))
+	paint.offsets = append(paint.offsets, len(paint.body))
 	paint.body = append(paint.body, 'k')
 	paint.body = svgw.AppendI64(paint.body, int64(id))
 	paint.body = append(paint.body, `)" stroke="none"/></g>`...)
@@ -304,7 +289,7 @@ func bandBand(paint *wavePaint, x int64, fill1, fill2 string) {
 	body = append(body, ` 20L`...)
 	body = append(body, sx0...)
 	body = append(body, ` 20`...)
-	body = closeFillTracked(body, &paint.urlOffsets, fill1)
+	body = closeFillTracked(body, &paint.offsets, fill1)
 
 	body = append(body, `<path d="M`...)
 	body = append(body, sx20...)
@@ -317,11 +302,11 @@ func bandBand(paint *wavePaint, x int64, fill1, fill2 string) {
 	body = append(body, ` 20L`...)
 	body = append(body, sx20...)
 	body = append(body, ` 20`...)
-	body = closeFillTracked(body, &paint.urlOffsets, fill2)
+	body = closeFillTracked(body, &paint.offsets, fill2)
 	paint.body = body
 
 	paint.startStroke(false)
-	p := paint.pending
+	p := paint.body
 	p = append(p, 'M')
 	p = append(p, sx0...)
 	p = append(p, ` 0L`...)
@@ -339,7 +324,7 @@ func bandBand(paint *wavePaint, x int64, fill1, fill2 string) {
 	p = append(p, ` 0L`...)
 	p = append(p, sx20...)
 	p = append(p, ` 0`...)
-	paint.pending = p
+	paint.body = p
 }
 
 func lineBand(paint *wavePaint, x, y int64, dash bool, fill string) {
@@ -352,18 +337,18 @@ func lineBand(paint *wavePaint, x, y int64, dash bool, fill string) {
 	body = cmdL(body, x+scan.XS, scan.YS)
 	body = cmdL(body, x+9, scan.YS)
 	body = append(body, 'Z')
-	paint.body = closeFillTracked(body, &paint.urlOffsets, fill)
+	paint.body = closeFillTracked(body, &paint.offsets, fill)
 
 	hline(paint, x, 3, y, dash)
 
 	paint.startStroke(false)
-	p := paint.pending
+	p := paint.body
 	p = cmdM(p, x+scan.XS, 0)
 	p = cmdL(p, x+9, 0)
 	p = cmdL(p, x+3, y)
 	p = cmdL(p, x+9, scan.YS)
 	p = cmdH(p, x+scan.XS)
-	paint.pending = p
+	paint.body = p
 }
 
 func bandLine(paint *wavePaint, x int64, fill string, y int64, dash bool) {
@@ -376,36 +361,36 @@ func bandLine(paint *wavePaint, x int64, fill string, y int64, dash bool) {
 	body = cmdL(body, x+3, scan.YS)
 	body = cmdL(body, x, scan.YS)
 	body = append(body, 'Z')
-	paint.body = closeFillTracked(body, &paint.urlOffsets, fill)
+	paint.body = closeFillTracked(body, &paint.offsets, fill)
 
 	paint.startStroke(false)
-	p := paint.pending
+	p := paint.body
 	p = cmdM(p, x, 0)
 	p = cmdL(p, x+3, 0)
 	p = cmdL(p, x+9, y)
 	p = cmdL(p, x+3, scan.YS)
 	p = cmdH(p, x)
-	paint.pending = p
+	paint.body = p
 
 	hline(paint, x+9, scan.XS-9, y, dash)
 }
 
 func slope(paint *wavePaint, x, y1, y2 int64, dash bool) {
 	paint.startStroke(dash)
-	p := paint.pending
+	p := paint.body
 	p = cmdM(p, x, y1)
 	p = cmdL(p, x+3, y1)
 	p = cmdL(p, x+9, y2)
 	p = cmdH(p, x+scan.XS)
-	paint.pending = p
+	paint.body = p
 }
 
 func hline(paint *wavePaint, x, w, y int64, dash bool) {
 	paint.startStroke(dash)
-	p := paint.pending
+	p := paint.body
 	p = cmdM(p, x, y)
 	p = cmdH(p, x+w)
-	paint.pending = p
+	paint.body = p
 }
 
 func rails(paint *wavePaint, x, w int64) {
@@ -413,7 +398,7 @@ func rails(paint *wavePaint, x, w int64) {
 	sx := svgw.AppendI64(bx[:0], x)
 	sxw := svgw.AppendI64(bxw[:0], x+w)
 	paint.startStroke(false)
-	p := paint.pending
+	p := paint.body
 	p = append(p, 'M')
 	p = append(p, sx...)
 	p = append(p, ` 0H`...)
@@ -422,7 +407,7 @@ func rails(paint *wavePaint, x, w int64) {
 	p = append(p, sx...)
 	p = append(p, ` 20H`...)
 	p = append(p, sxw...)
-	paint.pending = p
+	paint.body = p
 }
 
 func arrowAt(body []byte, x int64, rise bool, ink string) []byte {
@@ -481,7 +466,7 @@ func writeClockPattern(body []byte, id int, key clockKey, ink string) []byte {
 func clockEdge(paint *wavePaint, c code, x0, x1 int64) {
 	dash := c.kind == codeDashH || c.kind == codeDashL
 	paint.startStroke(dash)
-	paint.pending = edgeD(paint.pending, c, x0, x1)
+	paint.body = edgeD(paint.body, c, x0, x1)
 	if c.kind == codeRiseA || c.kind == codeFallA {
 		paint.flushPending()
 		paint.body = arrowAt(paint.body, x0, c.kind == codeRiseA, paint.scheme.Ink)
@@ -530,7 +515,7 @@ func drawRect(paint *wavePaint, x, y, w, h int64, fill string) {
 	}
 	if rest, ok := strings.CutPrefix(fill, "url(#"); ok {
 		body = append(body, `url(#`...)
-		paint.urlOffsets = append(paint.urlOffsets, len(body))
+		paint.offsets = append(paint.offsets, len(body))
 		body = append(body, rest...)
 	} else {
 		body = append(body, fill...)

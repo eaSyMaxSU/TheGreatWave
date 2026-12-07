@@ -1,7 +1,6 @@
 package scan
 
 import (
-	"encoding/binary"
 	"math"
 	"strconv"
 	"strings"
@@ -14,6 +13,20 @@ import (
 const (
 	dots8 uint64 = 0x2e2e2e2e2e2e2e2e
 )
+
+// ReadU64LE reads 8 bytes from s starting at i as a little-endian uint64
+// without allocating a temporary slice. Caller must ensure i+8 <= len(s).
+func ReadU64LE(s string, i int) uint64 {
+	_ = s[i+7]
+	return uint64(s[i]) |
+		uint64(s[i+1])<<8 |
+		uint64(s[i+2])<<16 |
+		uint64(s[i+3])<<24 |
+		uint64(s[i+4])<<32 |
+		uint64(s[i+5])<<40 |
+		uint64(s[i+6])<<48 |
+		uint64(s[i+7])<<56
+}
 
 // Is8Digits reports whether the 8 bytes of word are all ASCII digits '0'..'9'.
 func Is8Digits(word uint64) bool {
@@ -96,9 +109,7 @@ func SplitComment(s string, at int) (code string, comment string, hasComment boo
 	i := 0
 	found := -1
 	for i+8 <= n {
-		word := binary.LittleEndian.Uint64([]byte{
-			s[i], s[i+1], s[i+2], s[i+3], s[i+4], s[i+5], s[i+6], s[i+7],
-		})
+		word := ReadU64LE(s, i)
 		if word == dots8 || Is8Digits(word) {
 			i += 8
 			continue

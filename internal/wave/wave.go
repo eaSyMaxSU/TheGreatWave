@@ -1,7 +1,6 @@
 package wave
 
 import (
-	"encoding/binary"
 	"math"
 	"strings"
 
@@ -98,6 +97,10 @@ func timingScale(period float64, hscale int32) (float64, *errs.Error) {
 }
 
 func compileWindow(wave string, period float64, hscale int32, phaseBricks, widthBricks float64) (*waveOut, *errs.Error) {
+	return compileWindowWithMarkers(wave, period, hscale, phaseBricks, widthBricks, true)
+}
+
+func compileWindowWithMarkers(wave string, period float64, hscale int32, phaseBricks, widthBricks float64, trackMarkers bool) (*waveOut, *errs.Error) {
 	scale, err := timingScale(period, hscale)
 	if err != nil {
 		return nil, err
@@ -118,8 +121,9 @@ func compileWindow(wave string, period float64, hscale int32, phaseBricks, width
 	right := left + widthBricks*float64(scan.XS)
 
 	b := waveBuilder{
-		skip:   skip,
-		visEnd: visEnd,
+		skip:         skip,
+		visEnd:       visEnd,
+		trackMarkers: trackMarkers,
 		markers: markerTracker{
 			skip:  skip,
 			left:  left,
@@ -389,10 +393,7 @@ func (s *segments) next() (waveSegment, bool) {
 	n := 1
 	if n < rlen && (rem[n] == '.' || rem[n] == '|') {
 		for n+8 <= rlen {
-			word := binary.LittleEndian.Uint64([]byte{
-				rem[n], rem[n+1], rem[n+2], rem[n+3],
-				rem[n+4], rem[n+5], rem[n+6], rem[n+7],
-			})
+			word := scan.ReadU64LE(rem, n)
 			if word == dots8 {
 				n += 8
 			} else {
@@ -490,11 +491,12 @@ func (m *markerTracker) finish() (int, []float64, []float64) {
 }
 
 type waveBuilder struct {
-	pats    []pat
-	length  int64
-	skip    int64
-	visEnd  int64
-	markers markerTracker
+	pats         []pat
+	length       int64
+	skip         int64
+	visEnd       int64
+	trackMarkers bool
+	markers      markerTracker
 }
 
 func (b *waveBuilder) addFill(c code, count int64) bool {
@@ -506,7 +508,9 @@ func (b *waveBuilder) addFill(c code, count int64) bool {
 	if !ok {
 		return false
 	}
-	b.markers.push(at, end, c.kind == codeBus, false, code{})
+	if b.trackMarkers {
+		b.markers.push(at, end, c.kind == codeBus, false, code{})
+	}
 	b.length = end
 	if end > b.skip && at < b.visEnd {
 		if len(b.pats) > 0 {
@@ -543,7 +547,9 @@ func (b *waveBuilder) addLead(lead, hold code, holds int64) bool {
 	if !ok {
 		return false
 	}
-	b.markers.push(at, end, hold.kind == codeBus, true, lead)
+	if b.trackMarkers {
+		b.markers.push(at, end, hold.kind == codeBus, true, lead)
+	}
 	b.length = end
 	if end > b.skip && at < b.visEnd {
 		b.pats = append(b.pats, pat{
@@ -574,7 +580,9 @@ func (b *waveBuilder) addClock(s0, s1, s2, s3 code, extra, times int64) bool {
 	if !ok {
 		return false
 	}
-	b.markers.push(at, end, false, false, code{})
+	if b.trackMarkers {
+		b.markers.push(at, end, false, false, code{})
+	}
 	b.length = end
 	if end > b.skip && at < b.visEnd {
 		if len(b.pats) > 0 {

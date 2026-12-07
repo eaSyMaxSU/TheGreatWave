@@ -213,7 +213,7 @@ func TestWaveBricksAndMarkers(t *testing.T) {
 func TestGeomAndViewportBounds(t *testing.T) {
 	// Unknown-to-bus transitions keep both bands and request hatch.
 	for _, pair := range [2][2]byte{{'x', '3'}, {'3', 'x'}} {
-		paint := newWavePaint(&scheme.Light, 0)
+		paint := wavePaint{scheme: &scheme.Light}
 		drawSoft(&paint, pair[0], pair[1], 40)
 		paint.flushPending()
 		svg := string(paint.body)

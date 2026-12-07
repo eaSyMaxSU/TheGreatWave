@@ -1,8 +1,6 @@
 package gtl
 
 import (
-	"strconv"
-
 	"github.com/eaSyMaxSU/TheGreatWave/internal/draw"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/svgw"
@@ -23,12 +21,14 @@ func Write(net *Netlist, scene *Scene, out []byte, indent uint8, s *scheme.Schem
 	if gates == 1 {
 		noun = "gate"
 	}
-	desc := strconv.Itoa(gates) + " " + noun
+	var descArr [32]byte
+	descBuf := svgw.AppendI64(descArr[:0], int64(gates))
+	descBuf = append(descBuf, ' ')
+	descBuf = append(descBuf, noun...)
 	need := 1024 + len(scene.Gates)*640 + len(scene.Wires)*140 + len(scene.Pills)*256 + len(scene.Nets)*128
-	if cap(out) < need {
+	out = out[:0]
+	if cap(out) == 0 {
 		out = make([]byte, 0, need)
-	} else {
-		out = out[:0]
 	}
 	title := "Gate netlist"
 	if scene.HasTitle {
@@ -42,7 +42,7 @@ func Write(net *Netlist, scene *Scene, out []byte, indent uint8, s *scheme.Schem
 		margin,
 		draw.Point{X: scene.Width, Y: scene.Height},
 		title,
-		desc,
+		string(descBuf),
 		s,
 	)
 	out = paint(scene, out, s)
