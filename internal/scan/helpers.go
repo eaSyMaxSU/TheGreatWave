@@ -1,0 +1,469 @@
+package scan
+
+import (
+	"encoding/binary"
+	"math"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
+)
+
+const (
+	dots8 uint64 = 0x2e2e2e2e2e2e2e2e
+)
+
+// Is8Digits reports whether the 8 bytes of word are all ASCII digits '0'..'9'.
+func Is8Digits(word uint64) bool {
+	return (word&0xf0f0f0f0f0f0f0f0) == 0x3030303030303030 &&
+		((word+0x4646464646464646)&0x8080808080808080) == 0
+}
+
+// Is8Dots reports whether all 8 bytes of word are '.'.
+func Is8Dots(word uint64) bool {
+	return word == dots8
+}
+
+// StripBOM strips a leading UTF-8 BOM if present, returning the normalized
+// string and the byte offset base (0 or 3).
+func StripBOM(source string) (string, int) {
+	if strings.HasPrefix(source, "\ufeff") {
+		return source[3:], 3
+	}
+	return source, 0
+}
+
+// ForEachLineInclusive iterates over s line-by-line (including trailing '\n'),
+// matching Rust's str::split_inclusive('\n') semantics.
+func ForEachLineInclusive(s string, fn func(raw string, offset int) *errs.Error) *errs.Error {
+	offset := 0
+	for offset < len(s) {
+		idx := strings.IndexByte(s[offset:], '\n')
+		var raw string
+		if idx >= 0 {
+			raw = s[offset : offset+idx+1]
+		} else {
+			raw = s[offset:]
+		}
+		if err := fn(raw, offset); err != nil {
+			return err
+		}
+		offset += len(raw)
+	}
+	return nil
+}
+
+// FirstCodeLine returns the first non-empty, non-comment line in source for
+// diagram-type dispatch (@gtl, @hls, @asm, or default wave).
+func FirstCodeLine(source string) (string, bool) {
+	offset := 0
+	for offset < len(source) {
+		idx := strings.IndexByte(source[offset:], '\n')
+		var raw string
+		if idx >= 0 {
+			raw = source[offset : offset+idx+1]
+		} else {
+			raw = source[offset:]
+		}
+		at := offset
+		offset += len(raw)
+		trimmed := strings.TrimLeftFunc(raw, unicode.IsSpace)
+		if len(trimmed) == 0 || trimmed[0] == '#' {
+			continue
+		}
+		// Only diagram headers (@gtl, @hls, @asm) start with '@'. Avoid scanning
+		// a huge wave line just to confirm it does not begin with '@'.
+		if trimmed[0] != '@' {
+			return trimmed, true
+		}
+		code, _, _, err := SplitComment(raw, at)
+		if err != nil {
+			return "", false
+		}
+		line := strings.TrimSpace(code)
+		if len(line) > 0 {
+			return line, true
+		}
+	}
+	return "", false
+}
+
+// SplitComment splits a line at the first '#' outside single or double quotes.
+func SplitComment(s string, at int) (code string, comment string, hasComment bool, err *errs.Error) {
+	n := len(s)
+	i := 0
+	found := -1
+	for i+8 <= n {
+		word := binary.LittleEndian.Uint64([]byte{
+			s[i], s[i+1], s[i+2], s[i+3], s[i+4], s[i+5], s[i+6], s[i+7],
+		})
+		if word == dots8 || Is8Digits(word) {
+			i += 8
+			continue
+		}
+		end := i + 8
+		for i < end {
+			b := s[i]
+			if b == '#' {
+				found = i
+				i = n
+				break
+			}
+			if b == '\'' || b == '"' {
+				found, err = scanCommentQuoted(s, i, at)
+				if err != nil {
+					return "", "", false, err
+				}
+				i = n
+				break
+			}
+			i++
+		}
+	}
+	for i < n {
+		b := s[i]
+		if b == '#' {
+			found = i
+			break
+		}
+		if b == '\'' || b == '"' {
+			found, err = scanCommentQuoted(s, i, at)
+			if err != nil {
+				return "", "", false, err
+			}
+			break
+		}
+		i++
+	}
+	if found < 0 {
+		return s, "", false, nil
+	}
+	body := strings.TrimRight(s[found+1:], "\n\r")
+	body = strings.TrimSpace(body)
+	return s[:found], body, true, nil
+}
+
+func scanCommentQuoted(s string, start int, at int) (int, *errs.Error) {
+	n := len(s)
+	quote := s[start]
+	escaped := false
+	i := start + 1
+	for i < n {
+		c := s[i]
+		if escaped {
+			escaped = false
+		} else if quote != 0 {
+			if c == '\\' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+		} else if c == '#' {
+			return i, nil
+		} else if c == '\'' || c == '"' {
+			quote = c
+		}
+		i++
+	}
+	if quote != 0 {
+		off := at
+		if n > 0 {
+			off = at + n - 1
+		}
+		return -1, errs.New(off, "unterminated quoted string")
+	}
+	return -1, nil
+}
+
+// RawLine is a non-empty logical line collected with its leading and trailing comments.
+type RawLine struct {
+	Indent      int
+	Text        string
+	At          int
+	Leading     []string
+	Trailing    string
+	HasTrailing bool
+}
+
+// RawLines collects chart lines, attaching comments to the next construct.
+// A final trailing comment block with no following construct produces a RawLine
+// with empty Text.
+func RawLines(source string) ([]RawLine, *errs.Error) {
+	var lines []RawLine
+	var pending []string
+	offset := 0
+	for offset < len(source) {
+		idx := strings.IndexByte(source[offset:], '\n')
+		var raw string
+		if idx >= 0 {
+			raw = source[offset : offset+idx+1]
+		} else {
+			raw = source[offset:]
+		}
+		at := offset
+		offset += len(raw)
+
+		code, comment, hasComment, err := SplitComment(raw, at)
+		if err != nil {
+			return nil, err
+		}
+		trimmed := strings.TrimSpace(code)
+		if len(trimmed) == 0 {
+			if hasComment {
+				pending = append(pending, comment)
+			}
+			continue
+		}
+		indent := 0
+		for indent < len(code) && (code[indent] == ' ' || code[indent] == '\t') {
+			indent++
+		}
+		trimmedStart := strings.TrimLeftFunc(code, unicode.IsSpace)
+		start := len(code) - len(trimmedStart)
+		lines = append(lines, RawLine{
+			Indent:      indent,
+			Text:        trimmed,
+			At:          at + start,
+			Leading:     pending,
+			Trailing:    comment,
+			HasTrailing: hasComment,
+		})
+		pending = nil
+	}
+	if len(pending) > 0 {
+		lines = append(lines, RawLine{
+			Indent:  0,
+			Text:    "",
+			At:      offset,
+			Leading: pending,
+		})
+	}
+	return lines, nil
+}
+
+// Token is a whitespace-separated token parsed by Tokens, distinguishing
+// quoted strings from unquoted tokens.
+type Token struct {
+	Text   string
+	Quoted bool
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+// Text unwraps a single quoted string or returns s unchanged if unquoted.
+func Text(s string, at int) (string, *errs.Error) {
+	if len(s) > 0 && (s[0] == '\'' || s[0] == '"') {
+		parts, err := Tokens(s, at)
+		if err != nil {
+			return "", err
+		}
+		if len(parts) != 1 {
+			return "", errs.New(at, "expected one quoted string")
+		}
+		return parts[0].Text, nil
+	}
+	return s, nil
+}
+
+// Tokens splits s into whitespace-delimited tokens, unescaping quoted strings.
+func Tokens(s string, at int) ([]Token, *errs.Error) {
+	var result []Token
+	n := len(s)
+	i := 0
+	for i < n {
+		b := s[i]
+		if b < 0x80 {
+			if isASCIIWhitespace(b) {
+				i++
+				continue
+			}
+			if b != '\'' && b != '"' {
+				start := i
+				i++
+				for i < n {
+					nb := s[i]
+					if nb < 0x80 {
+						if isASCIIWhitespace(nb) {
+							break
+						}
+						i++
+					} else {
+						c, w := utf8.DecodeRuneInString(s[i:])
+						if unicode.IsSpace(c) {
+							break
+						}
+						i += w
+					}
+				}
+				result = append(result, Token{Text: s[start:i], Quoted: false})
+				continue
+			}
+		} else {
+			c, w := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(c) {
+				i += w
+				continue
+			}
+			start := i
+			i += w
+			for i < n {
+				nb := s[i]
+				if nb < 0x80 {
+					if isASCIIWhitespace(nb) {
+						break
+					}
+					i++
+				} else {
+					nc, nw := utf8.DecodeRuneInString(s[i:])
+					if unicode.IsSpace(nc) {
+						break
+					}
+					i += nw
+				}
+			}
+			result = append(result, Token{Text: s[start:i], Quoted: false})
+			continue
+		}
+
+		quote := b
+		i++
+		var value strings.Builder
+		closed := false
+		segStart := i
+		for i < n {
+			c := s[i]
+			if c == quote {
+				if segStart < i {
+					value.WriteString(s[segStart:i])
+				}
+				i++
+				closed = true
+				break
+			}
+			if c == '\\' {
+				if segStart < i {
+					value.WriteString(s[segStart:i])
+				}
+				i++
+				if i >= n {
+					return nil, errs.New(at+i, "unfinished escape")
+				}
+				escaped, w := utf8.DecodeRuneInString(s[i:])
+				i += w
+				switch escaped {
+				case 'u':
+					r, err := unicodeEscape(s, &i, at)
+					if err != nil {
+						return nil, err
+					}
+					value.WriteRune(r)
+				case 'n':
+					value.WriteByte('\n')
+				case 'r':
+					value.WriteByte('\r')
+				case 't':
+					value.WriteByte('\t')
+				case '\\':
+					value.WriteByte('\\')
+				case '\'':
+					value.WriteByte('\'')
+				case '"':
+					value.WriteByte('"')
+				default:
+					return nil, errs.New(at+i, "unsupported escape; use n, r, t, a quote, or a backslash")
+				}
+				segStart = i
+			} else {
+				i++
+			}
+		}
+		if !closed {
+			return nil, errs.New(at+i, "unterminated quoted string")
+		}
+		if i < n {
+			next := s[i]
+			var isWS bool
+			if next < 0x80 {
+				isWS = isASCIIWhitespace(next)
+			} else {
+				r, _ := utf8.DecodeRuneInString(s[i:])
+				isWS = unicode.IsSpace(r)
+			}
+			if !isWS {
+				return nil, errs.New(at+i, "quoted labels must be separated by whitespace")
+			}
+		}
+		result = append(result, Token{Text: value.String(), Quoted: true})
+	}
+	return result, nil
+}
+
+func parseHex4(s string, i *int, at int) (uint32, *errs.Error) {
+	if *i+4 > len(s) {
+		return 0, errs.New(at+*i, "Unicode escapes need four hex digits")
+	}
+	digits := s[*i : *i+4]
+	for k := 0; k < 4; k++ {
+		c := digits[k]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return 0, errs.New(at+*i, "Unicode escapes need four hex digits")
+		}
+	}
+	val, _ := strconv.ParseUint(digits, 16, 32)
+	*i += 4
+	return uint32(val), nil
+}
+
+func unicodeEscape(s string, i *int, at int) (rune, *errs.Error) {
+	code, err := parseHex4(s, i, at)
+	if err != nil {
+		return 0, err
+	}
+	if code >= 0xd800 && code <= 0xdbff {
+		if !strings.HasPrefix(s[*i:], `\u`) {
+			return 0, errs.New(at+*i, "high surrogate needs a low surrogate")
+		}
+		*i += 2
+		low, err := parseHex4(s, i, at)
+		if err != nil {
+			return 0, err
+		}
+		if low < 0xdc00 || low > 0xdfff {
+			return 0, errs.New(at+*i, "invalid low surrogate")
+		}
+		code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00
+	}
+	r := rune(code)
+	if !utf8.ValidRune(r) {
+		return 0, errs.New(at+*i, "invalid Unicode scalar")
+	}
+	return r, nil
+}
+
+// Number parses a finite float64 in [lo, hi], matching Rust's f64::from_str syntax.
+func Number(s string, at int, lo, hi float64) (float64, *errs.Error) {
+	if len(s) == 0 {
+		return 0, errs.New(at, formatNumberRangeErr(lo, hi))
+	}
+	// Reject Go-specific float syntax (underscores, hex floats) that Rust's parse::<f64> rejects.
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '_' || c == 'x' || c == 'X' {
+			return 0, errs.New(at, formatNumberRangeErr(lo, hi))
+		}
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < lo || v > hi {
+		return 0, errs.New(at, formatNumberRangeErr(lo, hi))
+	}
+	return v, nil
+}
+
+func formatNumberRangeErr(lo, hi float64) string {
+	return "expected a finite number between " + strconv.FormatFloat(lo, 'g', -1, 64) +
+		" and " + strconv.FormatFloat(hi, 'g', -1, 64)
+}
