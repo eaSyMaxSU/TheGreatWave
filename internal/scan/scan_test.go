@@ -180,6 +180,27 @@ func TestTokensVerticalTabAndUnescapedQuotedZeroAlloc(t *testing.T) {
 	if _, err := Tokens("\"a\"\vb", 0); err == nil {
 		t.Fatalf("expected error for quoted token followed by \\v")
 	}
+
+	// Text() unwraps single quoted string with trailing whitespace and rejects multiple strings.
+	got, err := Text(`"hello world"  `, 0)
+	if err != nil || got != "hello world" {
+		t.Fatalf("Text single = (%q, %v)", got, err)
+	}
+	if _, err := Text(`"a" "b"`, 4); err == nil || err.Offset != 4 {
+		t.Fatalf("Text multiple expected err at 4, got %v", err)
+	}
+	if got, err := Text(`plain`, 0); err != nil || got != "plain" {
+		t.Fatalf("Text plain = (%q, %v)", got, err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		v, err := Text(`"no-escapes"`, 0)
+		if err != nil || v != "no-escapes" {
+			t.Fatalf("unexpected Text result: %q, %v", v, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Text unescaped quoted string took %.0f allocs, want 0", allocs)
+	}
 }
 
 func TestSplitCommentSWARPositions(t *testing.T) {

@@ -231,7 +231,7 @@ type RawLine struct {
 // A final trailing comment block with no following construct produces a RawLine
 // with empty Text.
 func RawLines(source string) ([]RawLine, *errs.Error) {
-	var lines []RawLine
+	lines := make([]RawLine, 0, strings.Count(source, "\n")+1)
 	var pending []string
 	offset := 0
 	for offset < len(source) {
@@ -297,22 +297,120 @@ func isASCIIWhitespace(b byte) bool {
 // Text unwraps a single quoted string or returns s unchanged if unquoted.
 func Text(s string, at int) (string, *errs.Error) {
 	if len(s) > 0 && (s[0] == '\'' || s[0] == '"') {
-		parts, err := Tokens(s, at)
+		tok, next, err := scanQuotedToken(s, 0, at)
 		if err != nil {
 			return "", err
 		}
-		if len(parts) != 1 {
+		// Skip any trailing whitespace; another token means more than one quoted string.
+		for next < len(s) {
+			b := s[next]
+			if b < 0x80 {
+				if isASCIIWhitespace(b) {
+					next++
+					continue
+				}
+				return "", errs.New(at, "expected one quoted string")
+			}
+			r, w := utf8.DecodeRuneInString(s[next:])
+			if unicode.IsSpace(r) {
+				next += w
+				continue
+			}
 			return "", errs.New(at, "expected one quoted string")
 		}
-		return parts[0].Text, nil
+		return tok, nil
 	}
 	return s, nil
 }
 
+func scanQuotedToken(s string, start int, at int) (string, int, *errs.Error) {
+	n := len(s)
+	quote := s[start]
+	i := start + 1
+	var value strings.Builder
+	hasEscape := false
+	closed := false
+	segStart := i
+	var tokText string
+	for i < n {
+		c := s[i]
+		if c == quote {
+			if hasEscape {
+				if segStart < i {
+					value.WriteString(s[segStart:i])
+				}
+				tokText = value.String()
+			} else {
+				tokText = s[segStart:i]
+			}
+			i++
+			closed = true
+			break
+		}
+		if c == '\\' {
+			hasEscape = true
+			if segStart < i {
+				value.WriteString(s[segStart:i])
+			}
+			i++
+			if i >= n {
+				return "", i, errs.New(at+i, "unfinished escape")
+			}
+			escaped, w := utf8.DecodeRuneInString(s[i:])
+			i += w
+			switch escaped {
+			case 'u':
+				r, err := unicodeEscape(s, &i, at)
+				if err != nil {
+					return "", i, err
+				}
+				value.WriteRune(r)
+			case 'n':
+				value.WriteByte('\n')
+			case 'r':
+				value.WriteByte('\r')
+			case 't':
+				value.WriteByte('\t')
+			case '\\':
+				value.WriteByte('\\')
+			case '\'':
+				value.WriteByte('\'')
+			case '"':
+				value.WriteByte('"')
+			default:
+				return "", i, errs.New(at+i, "unsupported escape; use n, r, t, a quote, or a backslash")
+			}
+			segStart = i
+		} else {
+			i++
+		}
+	}
+	if !closed {
+		return "", i, errs.New(at+i, "unterminated quoted string")
+	}
+	if i < n {
+		next := s[i]
+		var isWS bool
+		if next < 0x80 {
+			isWS = isASCIIWhitespace(next)
+		} else {
+			r, _ := utf8.DecodeRuneInString(s[i:])
+			isWS = unicode.IsSpace(r)
+		}
+		if !isWS {
+			return "", i, errs.New(at+i, "quoted labels must be separated by whitespace")
+		}
+	}
+	return tokText, i, nil
+}
+
 // Tokens splits s into whitespace-delimited tokens, unescaping quoted strings.
 func Tokens(s string, at int) ([]Token, *errs.Error) {
-	var result []Token
 	n := len(s)
+	if n == 0 {
+		return nil, nil
+	}
+	result := make([]Token, 0, 6)
 	i := 0
 	for i < n {
 		b := s[i]
@@ -369,82 +467,11 @@ func Tokens(s string, at int) ([]Token, *errs.Error) {
 			continue
 		}
 
-		quote := b
-		i++
-		var value strings.Builder
-		hasEscape := false
-		closed := false
-		segStart := i
-		var tokText string
-		for i < n {
-			c := s[i]
-			if c == quote {
-				if hasEscape {
-					if segStart < i {
-						value.WriteString(s[segStart:i])
-					}
-					tokText = value.String()
-				} else {
-					tokText = s[segStart:i]
-				}
-				i++
-				closed = true
-				break
-			}
-			if c == '\\' {
-				hasEscape = true
-				if segStart < i {
-					value.WriteString(s[segStart:i])
-				}
-				i++
-				if i >= n {
-					return nil, errs.New(at+i, "unfinished escape")
-				}
-				escaped, w := utf8.DecodeRuneInString(s[i:])
-				i += w
-				switch escaped {
-				case 'u':
-					r, err := unicodeEscape(s, &i, at)
-					if err != nil {
-						return nil, err
-					}
-					value.WriteRune(r)
-				case 'n':
-					value.WriteByte('\n')
-				case 'r':
-					value.WriteByte('\r')
-				case 't':
-					value.WriteByte('\t')
-				case '\\':
-					value.WriteByte('\\')
-				case '\'':
-					value.WriteByte('\'')
-				case '"':
-					value.WriteByte('"')
-				default:
-					return nil, errs.New(at+i, "unsupported escape; use n, r, t, a quote, or a backslash")
-				}
-				segStart = i
-			} else {
-				i++
-			}
+		tokText, next, err := scanQuotedToken(s, i, at)
+		if err != nil {
+			return nil, err
 		}
-		if !closed {
-			return nil, errs.New(at+i, "unterminated quoted string")
-		}
-		if i < n {
-			next := s[i]
-			var isWS bool
-			if next < 0x80 {
-				isWS = isASCIIWhitespace(next)
-			} else {
-				r, _ := utf8.DecodeRuneInString(s[i:])
-				isWS = unicode.IsSpace(r)
-			}
-			if !isWS {
-				return nil, errs.New(at+i, "quoted labels must be separated by whitespace")
-			}
-		}
+		i = next
 		result = append(result, Token{Text: tokText, Quoted: true})
 	}
 	return result, nil

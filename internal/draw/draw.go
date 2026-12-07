@@ -462,9 +462,12 @@ func mergeRuns(runs []axisRun) []axisRun {
 
 // Junctions returns all points where one net branches (three or more arms meet).
 func Junctions(paths [][]Point) []Point {
-	var flat []axisRun
-	var tall []axisRun
-	var scratch []Point
+	var flatBuf [16]axisRun
+	var tallBuf [16]axisRun
+	var scratchBuf [16]Point
+	flat := flatBuf[:0]
+	tall := tallBuf[:0]
+	scratch := scratchBuf[:0]
 	for _, path := range paths {
 		scratch = simplifyInto(path, scratch)
 		for i := 0; i+1 < len(scratch); i++ {
@@ -481,7 +484,11 @@ func Junctions(paths [][]Point) []Point {
 	}
 	flat = mergeRuns(flat)
 	tall = mergeRuns(tall)
-	candidates := make([]Point, 0, (len(flat)+len(tall))*2)
+	var candBuf [32]Point
+	candidates := candBuf[:0]
+	if need := (len(flat) + len(tall)) * 2; need > len(candBuf) {
+		candidates = make([]Point, 0, need)
+	}
 	for _, r := range flat {
 		candidates = append(candidates, Point{r.start, r.coord}, Point{r.end, r.coord})
 	}

@@ -128,4 +128,15 @@ func TestJunctionsOverlapAndDeterminism(t *testing.T) {
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("Junctions = %v, want %v", got, want)
 	}
+
+	// Non-branching net stays completely stack-allocated (0 allocs).
+	corner := [][]Point{{{0, 0}, {0, 10}, {10, 10}}}
+	allocs := testing.AllocsPerRun(50, func() {
+		if dots := Junctions(corner); len(dots) != 0 {
+			t.Fatalf("unexpected corner junction: %v", dots)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("non-branching Junctions took %.0f allocs, want 0", allocs)
+	}
 }
