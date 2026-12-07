@@ -86,6 +86,7 @@ type options struct {
 // RunOS executes the CLI using process arguments and standard I/O, returning
 // the process exit code (0 on success, 1 on error).
 func RunOS(runner Runner) int {
+	ignoreSIGPIPE()
 	return Run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, runner)
 }
 
@@ -110,7 +111,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer, runner Runner) error 
 	case actionVersion:
 		version := runner.Version
 		if version == "" {
-			version = "0.3.0"
+			version = "1.0.0"
 		}
 		return writeStdout(stdout, []byte(version+"\n"))
 	}
@@ -337,23 +338,56 @@ func resolvePath(p string) (string, bool) {
 	if p == "" {
 		return "", false
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", false
-	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+	// Resolve symlinks on the raw path before any lexical Clean/Abs so that
+	// paths like "symlink/../file.tgw" follow OS symlink resolution first.
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		if abs, err := filepath.Abs(resolved); err == nil {
+			return abs, true
+		}
 		return resolved, true
 	}
-	parent := filepath.Dir(abs)
-	base := filepath.Base(abs)
-	if base == "" || base == "." || base == string(filepath.Separator) {
+	parent, base := splitRawParentBase(p)
+	if base == "" || base == "." || base == ".." {
 		return "", false
 	}
 	resolvedParent, err := filepath.EvalSymlinks(parent)
 	if err != nil {
 		return "", false
 	}
-	return filepath.Join(resolvedParent, base), true
+	absParent, err := filepath.Abs(resolvedParent)
+	if err != nil {
+		absParent = resolvedParent
+	}
+	return filepath.Join(absParent, base), true
+}
+
+// splitRawParentBase splits p into parent and final path element without
+// lexically collapsing ".." segments across symlinks in parent.
+func splitRawParentBase(p string) (parent, base string) {
+	trimmed := p
+	for len(trimmed) > 1 && os.IsPathSeparator(trimmed[len(trimmed)-1]) {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	idx := -1
+	for i := len(trimmed) - 1; i >= 0; i-- {
+		if os.IsPathSeparator(trimmed[i]) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ".", trimmed
+	}
+	base = trimmed[idx+1:]
+	if idx == 0 {
+		return trimmed[:1], base
+	}
+	parent = trimmed[:idx]
+	// On Windows drive-root paths like "C:\foo", keep trailing separator on "C:\".
+	if len(parent) == 2 && parent[1] == ':' {
+		return trimmed[:idx+1], base
+	}
+	return parent, base
 }
 
 // Diagnostic formats a parse or render error with 1-based line and Unicode

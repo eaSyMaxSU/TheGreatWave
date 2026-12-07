@@ -15,7 +15,22 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 )
 
-const refBinPath = `C:\Users\maxsu\.gemini\antigravity-cli\brain\a4d5046f-e9d5-451d-9f62-ddab1d328ee2\scratch\ref_bin\tgw.exe`
+func findRefBin() string {
+	if env := os.Getenv("TGW_RUST_REF"); env != "" {
+		if _, err := os.Stat(env); err == nil {
+			return env
+		}
+	}
+	exe := "tgw"
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	cand := filepath.Join("..", "..", "target", "release", exe)
+	if _, err := os.Stat(cand); err == nil {
+		return cand
+	}
+	return ""
+}
 
 func mockRunner() Runner {
 	return Runner{
@@ -31,7 +46,8 @@ func mockRunner() Runner {
 
 func runRefBin(t *testing.T, stdin []byte, args ...string) (stdout, stderr string, exitCode int, ok bool) {
 	t.Helper()
-	if _, err := os.Stat(refBinPath); err != nil {
+	refBinPath := findRefBin()
+	if refBinPath == "" {
 		return "", "", 0, false
 	}
 	cmd := exec.Command(refBinPath, args...)
@@ -227,6 +243,17 @@ func TestRenderRefusesToOverwriteDiagramAndAllowsInPlaceConvert(t *testing.T) {
 		if !sameFile(nonExistentIn, nonExistentOut) {
 			t.Fatalf("expected sameFile for non-existent Windows case alias")
 		}
+		// Unicode BMP case matching (ä == Ä), while Kelvin (U+212A) != k and
+		// long s (U+017F) != s, matching Win32 CompareStringOrdinal.
+		if !sameFile(filepath.Join(dir, "missing_ä.tgw"), filepath.Join(dir, "missing_Ä.tgw")) {
+			t.Fatalf("expected sameFile for Windows BMP Unicode case alias")
+		}
+		if sameFile(filepath.Join(dir, "missing_k.tgw"), filepath.Join(dir, "missing_\u212A.tgw")) {
+			t.Fatalf("expected Kelvin sign not to match ASCII k under Windows ordinal compare")
+		}
+		if sameFile(filepath.Join(dir, "missing_s.tgw"), filepath.Join(dir, "missing_\u017F.tgw")) {
+			t.Fatalf("expected long-s not to match ASCII s under Windows ordinal compare")
+		}
 	}
 
 	// Symlink check (Windows may disallow unprivileged symlinks; skip only that subcheck if EPERM).
@@ -275,6 +302,21 @@ func TestRenderRefusesToOverwriteDiagramAndAllowsInPlaceConvert(t *testing.T) {
 				t.Fatalf("case alias mismatch with ref bin:\n go:  %q\n ref: %q", errBuf.String(), refErr)
 			}
 		}
+	}
+
+	// Verify in-place --convert with a syntax error does NOT truncate the input.
+	badConvertRunner := Runner{
+		Version: "0.3.0",
+		ToTGW: func(src string) (string, error) {
+			return "", errs.New(0, "syntax error")
+		},
+	}
+	var errOutBuf, errErrBuf bytes.Buffer
+	if code := Run([]string{input, "--convert", "-o", input}, strings.NewReader(""), &errOutBuf, &errErrBuf, badConvertRunner); code != 1 {
+		t.Fatalf("failed in-place --convert: code=%d err=%q", code, errErrBuf.String())
+	}
+	if after, err := os.ReadFile(input); err != nil || string(after) != original {
+		t.Fatalf("failed in-place --convert modified source: %q (%v)", string(after), err)
 	}
 
 	// Verify in-place --convert IS allowed!

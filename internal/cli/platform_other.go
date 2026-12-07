@@ -5,9 +5,14 @@ package cli
 import (
 	"errors"
 	"io"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 )
+
+func ignoreSIGPIPE() {
+	signal.Ignore(syscall.SIGPIPE)
+}
 
 func pathsEqual(left, right string) bool {
 	return filepath.Clean(left) == filepath.Clean(right)
