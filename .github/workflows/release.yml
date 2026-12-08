@@ -48,7 +48,7 @@ jobs:
           check-latest: false
       - name: Check release tag matches tgw.go Version
         run: |
-          version="$(sed -n 's/^const Version = "\([^"]*\)"/\1/p' tgw.go | head -n 1)"
+          version="$(sed -n 's/^const Version = "\([^"]*\)"/\1/p' tgw.go | head -n 1 | tr -d '\r\n')"
           test -n "$version" || { echo "Could not read Version from tgw.go"; exit 1; }
           test "$RELEASE_TAG" = "v$version" || { echo "Tag $RELEASE_TAG != v$version"; exit 1; }
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
