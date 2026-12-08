@@ -971,8 +971,141 @@ func TestBOMAwareErrorsAndDelayedLayoutFailureClearsOut(t *testing.T) {
 		}
 	}
 
-	if tgw.Version == "" {
-		t.Fatalf("tgw.Version must not be empty")
+	if tgw.Version != "1.0.0" {
+		t.Fatalf("tgw.Version = %q, want %q", tgw.Version, "1.0.0")
+	}
+}
+
+func TestDoubleBOMInvalidUTF8AndClonedWaveErr(t *testing.T) {
+	// 1. Double UTF-8 BOM: at most one leading BOM is stripped.
+	// For "\ufeff\ufeffclk: p\n", the second BOM stays part of the signal name.
+	doubleBOMWave := "\ufeff\ufeffclk: p\n"
+	singleBOMWave := "\ufeffclk: p\n"
+	gotDouble, err := tgw.Render(doubleBOMWave)
+	if err != nil {
+		t.Fatalf("Render(doubleBOMWave): %v", err)
+	}
+	gotSingle, err := tgw.Render(singleBOMWave)
+	if err != nil {
+		t.Fatalf("Render(singleBOMWave): %v", err)
+	}
+	if gotDouble == gotSingle {
+		t.Fatalf("double BOM wave was silently double-stripped (matched single BOM)")
+	}
+	if !strings.Contains(gotDouble, ">\ufeffclk<") {
+		t.Fatalf("double BOM wave did not preserve second BOM in signal label")
+	}
+
+	// For "\ufeff\ufeff@asm\nidle:\n  > idle\n", stripping only one BOM leaves
+	// "\ufeff@asm" so it must not dispatch to the ASM parser.
+	doubleBOMAsm := "\ufeff\ufeff@asm\nidle:\n  > idle\n"
+	if _, err := tgw.Parse(doubleBOMAsm); err == nil {
+		t.Fatalf("expected error for double-BOM @asm input, got nil")
+	} else {
+		var terr *tgw.Error
+		if !errors.As(err, &terr) || terr.Offset != 3 {
+			t.Fatalf("double-BOM @asm error = %v, want *tgw.Error at offset 3", err)
+		}
+	}
+
+	// If Rust reference binary is available, verify double-BOM parity directly.
+	if refBin := findRustRefBin(); refBin != "" {
+		refOut, refErr, refCode := runRustRef(t, refBin, []byte(doubleBOMWave))
+		if refCode != 0 || len(refErr) != 0 {
+			t.Fatalf("rust ref doubleBOMWave failed: code=%d err=%q", refCode, refErr)
+		}
+		if gotDouble+"\n" != string(refOut) {
+			t.Fatalf("doubleBOMWave mismatch vs Rust (go=%dB rust=%dB)", len(gotDouble)+1, len(refOut))
+		}
+		_, _, asmRefCode := runRustRef(t, refBin, []byte(doubleBOMAsm))
+		if asmRefCode == 0 {
+			t.Fatalf("expected rust ref to reject doubleBOMAsm")
+		}
+	}
+
+	// 2. Invalid UTF-8 rejected at library boundary with exact byte offset and cleared *out.
+	invalidCases := []struct {
+		name   string
+		src    string
+		offset int
+	}{
+		{"leading_invalid", "\xfe@gtl\nand a b -> y\n", 0},
+		{"mid_invalid_sequence", "a\xc3\x28b: p\n", 1},
+		{"trailing_invalid", "clk: p\n\xff", 7},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkErr := func(op string, err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s: expected error for invalid UTF-8", op)
+				}
+				var terr *tgw.Error
+				if !errors.As(err, &terr) {
+					t.Fatalf("%s: expected *tgw.Error, got %T (%v)", op, err, err)
+				}
+				if terr.Offset != tc.offset {
+					t.Fatalf("%s: offset = %d, want %d (msg=%q)", op, terr.Offset, tc.offset, terr.Message)
+				}
+			}
+			_, err := tgw.Parse(tc.src)
+			checkErr("Parse", err)
+			_, err = tgw.Render(tc.src)
+			checkErr("Render", err)
+			_, err = tgw.ToTGW(tc.src)
+			checkErr("ToTGW", err)
+
+			out := []byte("stale output")
+			checkErr("RenderInto", tgw.RenderInto(tc.src, &out))
+			if len(out) != 0 {
+				t.Fatalf("RenderInto did not clear *out on invalid UTF-8: %q", out)
+			}
+			out = []byte("stale output")
+			checkErr("RenderOpts", tgw.RenderOpts(tc.src, &out, 2))
+			if len(out) != 0 {
+				t.Fatalf("RenderOpts did not clear *out on invalid UTF-8: %q", out)
+			}
+			out = []byte("stale output")
+			checkErr("RenderThemed", tgw.RenderThemed(tc.src, &out, 0, &tgw.Dark))
+			if len(out) != 0 {
+				t.Fatalf("RenderThemed did not clear *out on invalid UTF-8: %q", out)
+			}
+		})
+	}
+
+	// 3. Cached wave layout error is cloned on each return so caller mutation cannot corrupt it.
+	delayedSrc := "\ufeff@tick 1e308 1e308\nclk: p...\n"
+	diagram, err := tgw.Parse(delayedSrc)
+	if err != nil {
+		t.Fatalf("Parse(delayedSrc): %v", err)
+	}
+	out := []byte("stale")
+	err1 := diagram.RenderInto(&out)
+	if err1 == nil || len(out) != 0 {
+		t.Fatalf("first RenderInto: err=%v len(out)=%d", err1, len(out))
+	}
+	var terr1 *tgw.Error
+	if !errors.As(err1, &terr1) || terr1.Offset != 3 {
+		t.Fatalf("first error = %v, want *tgw.Error at offset 3", err1)
+	}
+	origMsg := terr1.Message
+	terr1.Offset = 999
+	terr1.Message = "mutated by caller"
+
+	out = []byte("stale2")
+	err2 := diagram.RenderInto(&out)
+	if err2 == nil || len(out) != 0 {
+		t.Fatalf("second RenderInto: err=%v len(out)=%d", err2, len(out))
+	}
+	var terr2 *tgw.Error
+	if !errors.As(err2, &terr2) {
+		t.Fatalf("second error = %T, want *tgw.Error", err2)
+	}
+	if terr2 == terr1 {
+		t.Fatalf("cached waveErr returned same pointer without cloning")
+	}
+	if terr2.Offset != 3 || terr2.Message != origMsg {
+		t.Fatalf("cached waveErr corrupted: got {%d, %q}, want {3, %q}", terr2.Offset, terr2.Message, origMsg)
 	}
 }
 

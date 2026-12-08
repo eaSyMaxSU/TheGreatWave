@@ -1,6 +1,6 @@
 # The Great Wave
 
-`tgw` turns a text file into a compact SVG. One zero-dependency pure Rust binary draws four pictures, runs on desktop and Raspberry Pi alike, and builds without any external crates or system libraries.
+`tgw` turns a text file into a compact SVG. One zero-dependency pure Go (`CGO_ENABLED=0`) binary and embeddable Go library draws four pictures, runs on desktop and Raspberry Pi alike, and builds using only the Go standard library. SVG output and CLI behavior are byte-for-byte verified against the Rust v0.3.0 reference (`222aeec`).
 
 | First directive | Picture | SVG root class | Example |
 | --- | --- | --- | --- |
@@ -25,17 +25,25 @@ Use timing diagrams to explain signal relationships, ASM charts to describe cont
 
 ## Download and run
 
-Download the matching archive from [GitHub Releases](https://github.com/eaSyMaxSU/TheGreatWave/releases/latest). Every download contains a standalone `tgw` executable; no Rust installation, GUI libraries, or source checkout is needed. Extract it and run `tgw` from a terminal, or copy the executable to a directory on your `PATH`. Examples, this README, and the license are included.
+Download the matching archive from [GitHub Releases](https://github.com/eaSyMaxSU/TheGreatWave/releases/latest). Every download contains a standalone static/self-contained `tgw` executable (`CGO_ENABLED=0`); no Go toolchain, GUI libraries, or source checkout is needed. Extract it and run `tgw` from a terminal, or copy the executable to a directory on your `PATH`. Examples, this README, and the license are included.
 
-| Platform | Archive suffix | Requirements |
+| Platform | Archive | Minimum requirements |
 | --- | --- | --- |
-| macOS Apple Silicon (ARM64) | `aarch64-apple-darwin.tar.gz` | macOS 15 or newer |
-| Linux x86_64 | `x86_64-unknown-linux-gnu.tar.gz` | glibc 2.35 or newer |
-| Raspberry Pi / Linux ARM64 (64-bit) | `aarch64-unknown-linux-musl.tar.gz` | Static binary; runs on Raspberry Pi 3/4/5/Zero 2 W (64-bit) and any ARM64 Linux |
-| Raspberry Pi / Linux ARMv7 (32-bit) | `armv7-unknown-linux-musleabihf.tar.gz` | Static binary; runs on Raspberry Pi 2/3/4/Zero 2 W (32-bit hard-float) and ARMv7 Linux |
-| Windows x86_64 | `x86_64-pc-windows-msvc.zip` | Windows 10 or newer; the C runtime is statically linked |
+| Linux x86_64 | `tgw-v1.0.0-linux-amd64.tar.gz` | Linux kernel 3.2+, x86-64 (`GOAMD64=v1`), static binary |
+| Linux ARM64 / Raspberry Pi (64-bit) | `tgw-v1.0.0-linux-arm64.tar.gz` | Linux kernel 3.2+, ARMv8.0-A (`GOARM64=v8.0`), static binary (Pi 3/4/5/Zero 2 W 64-bit) |
+| Linux ARMv7 / Raspberry Pi (32-bit) | `tgw-v1.0.0-linux-armv7.tar.gz` | Linux kernel 3.2+, ARMv7 hard-float (`GOARM=7`), static binary (Pi 2/3/4/Zero 2 W 32-bit) |
+| Windows x86_64 | `tgw-v1.0.0-windows-amd64.zip` | Windows 10 / Server 2016+, x86-64 (`GOAMD64=v1`) |
+| Windows ARM64 | `tgw-v1.0.0-windows-arm64.zip` | Windows 10 / 11 ARM64 (`GOARM64=v8.0`) |
+| macOS Intel (x86_64) | `tgw-v1.0.0-darwin-amd64.tar.gz` | macOS 12 Monterey+, x86-64 (`GOAMD64=v1`) |
+| macOS Apple Silicon (ARM64) | `tgw-v1.0.0-darwin-arm64.tar.gz` | macOS 12 Monterey+, ARM64 (`GOARM64=v8.0`) |
 
-From the extracted directory, on macOS, Linux, or Raspberry Pi:
+Or install directly with Go (Go 1.27.4 or newer, zero external module dependencies):
+
+```sh
+CGO_ENABLED=0 go install github.com/eaSyMaxSU/TheGreatWave/cmd/tgw@v1.0.0
+```
+
+From an extracted release directory, on macOS, Linux, or Raspberry Pi:
 
 ```sh
 ./tgw examples/transfer.tgw -o transfer.svg
@@ -47,7 +55,7 @@ From the extracted directory, on macOS, Linux, or Raspberry Pi:
 
 On Windows PowerShell, replace `./tgw` with `.\tgw.exe`. The executable does not need the bundled examples or documentation beside it.
 
-Releases include `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256 ARCHIVE` on macOS, or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows (compare the result with `SHA256SUMS`). Downloads are **unsigned**, and the macOS binary is not notarized. macOS may require approval in System Settings → Privacy & Security after the first launch. If a trusted, checksum-verified download remains quarantined, remove quarantine only from that executable with `xattr -d com.apple.quarantine ./tgw`. Windows may show SmartScreen; approve only the verified file, without disabling system-wide protection.
+Releases include `SHA256SUMS` covering all seven archives. Verify with `sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256 ARCHIVE` on macOS, or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows (compare the result with `SHA256SUMS`). Downloads are **unsigned**, and the macOS binaries are not notarized. macOS may require approval in System Settings → Privacy & Security after the first launch. If a trusted, checksum-verified download remains quarantined, remove quarantine only from that executable with `xattr -d com.apple.quarantine ./tgw`. Windows may show SmartScreen; approve only the verified file, without disabling system-wide protection.
 
 ## Quick start
 
@@ -70,16 +78,16 @@ Render it, then open `handshake.svg` in a browser or image viewer:
 tgw handshake.tgw -o handshake.svg
 ```
 
-To build from source on desktop or directly on a Raspberry Pi (zero external dependencies):
+To build from source on desktop or directly on a Raspberry Pi (pure Go, zero external dependencies, no Rust or C compiler needed):
 
 ```sh
 git clone https://github.com/eaSyMaxSU/TheGreatWave.git
 cd TheGreatWave
-cargo build --locked --release
-./target/release/tgw examples/transfer.tgw -o transfer.svg
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
+./tgw examples/transfer.tgw -o transfer.svg
 ```
 
-Install [Rust through rustup](https://rustup.rs/) first; the checkout selects the compiler pinned in `rust-toolchain.toml`. Commands below assume `tgw` is on `PATH`; use `./tgw`, `.\tgw.exe`, or `./target/release/tgw` as appropriate for your installation.
+Install [Go](https://go.dev/dl/) 1.27.4 or newer first (see `go.mod`). Commands below assume `tgw` is on `PATH`; use `./tgw` or `.\tgw.exe` as appropriate for your installation.
 
 ## Input format
 
@@ -111,12 +119,12 @@ Quotes are the same in all four. A token that contains a space, `#`, a quote, or
 ## Render
 
 ```sh
-cargo build --release
-./target/release/tgw examples/transfer.tgw -o transfer.svg
-./target/release/tgw examples/asm.tgw -o asm.svg
-./target/release/tgw examples/hls.tgw -o hls.svg
-./target/release/tgw examples/gtl.tgw -o gtl.svg
-./target/release/tgw < examples/transfer.tgw > transfer.svg
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
+./tgw examples/transfer.tgw -o transfer.svg
+./tgw examples/asm.tgw -o asm.svg
+./tgw examples/hls.tgw -o hls.svg
+./tgw examples/gtl.tgw -o gtl.svg
+./tgw < examples/transfer.tgw > transfer.svg
 ```
 
 `-i` selects the input. `-o` selects the output. Omit the input, or pass `-`, to read stdin. Omit `-o`, or pass `-`, to write stdout. `--indent 2` pretty-prints the SVG. `tgw --help` lists every flag.
@@ -156,10 +164,10 @@ done
 ## Convert
 
 ```sh
-./target/release/tgw examples/transfer.tgw --convert
-./target/release/tgw examples/asm.tgw --convert
-./target/release/tgw examples/hls.tgw --convert
-./target/release/tgw examples/gtl.tgw --convert
+./tgw examples/transfer.tgw --convert
+./tgw examples/asm.tgw --convert
+./tgw examples/hls.tgw --convert
+./tgw examples/gtl.tgw --convert
 ```
 
 `--convert` reprints a timing diagram starting with `@wvf` and aligned columns, an ASM chart at a 2-space indent, an HLS schedule with every cycle header filled in, and a gate netlist as `@gtl` followed by one gate per line. Supported data is kept. A `#` comment stays with the construct it precedes, including an end-of-line note.
@@ -550,119 +558,160 @@ Use quotes for multi-word names rather than trying to align the tokens with spac
 
 Bus transitions cross at the same point, and a label is centered on the visible part of its value. A gap clears the trace underneath it. Each SVG has a title, a description, and paint ids that belong to that document only. There is no global stylesheet, so several diagrams can sit on one page.
 
-A long clock is one shared pattern. A long hold is one stroke. `@bounds` drops geometry outside the window, including annotations, instead of emitting it and hiding it. `render_into` reuses the caller's buffer. Text is measured against a conservative sans-serif, so a label's exact width can differ slightly by platform.
+A long clock is one shared pattern. A long hold is one stroke. `@bounds` drops geometry outside the window, including annotations, instead of emitting it and hiding it. `RenderInto` reuses the caller's buffer. Text is measured against a conservative sans-serif, so a label's exact width can differ slightly by platform.
 
-ASM boxes, HLS cards, and every pill sit on a pixel grid. Text plus padding is snapped outward to 4px. A border is a filled rounded rectangle with its fill inset by 1px, so a 1px edge stays on whole pixels. HLS cycle rules are 1px filled rectangles. A wire in a chart, a schedule, or a netlist is a 2px stroke centred on whole-pixel coordinates, so each straight run covers exactly two pixel rows or columns at any whole-number scale; only its rounded corners, gate outlines, diamonds, bubbles, dots, and text are antialiased. Both palettes include a `scheme::DARK` counterpart for dark-mode SVG exports. The root transform is `translate(8,8)`.
+ASM boxes, HLS cards, and every pill sit on a pixel grid. Text plus padding is snapped outward to 4px. A border is a filled rounded rectangle with its fill inset by 1px, so a 1px edge stays on whole pixels. HLS cycle rules are 1px filled rectangles. A wire in a chart, a schedule, or a netlist is a 2px stroke centred on whole-pixel coordinates, so each straight run covers exactly two pixel rows or columns at any whole-number scale; only its rounded corners, gate outlines, diamonds, bubbles, dots, and text are antialiased. Both palettes include a `tgw.Dark` (`scheme.Dark`) counterpart for dark-mode SVG exports. The root transform is `translate(8,8)`.
 
 ## Performance
 
-`tgw` is designed for high throughput, low memory overhead, and small binary size so it runs smoothly on constrained hardware such as a Raspberry Pi as well as in CI pipelines and documentation generators.
+`tgw` v1.0.0 is written in pure Go (`CGO_ENABLED=0`, zero external dependencies, zero `unsafe`) with byte-for-byte SVG and `--convert` output identical to the Rust v0.3.0 reference (`222aeec`).
 
-Measured on x86_64 Linux (`rustc 1.98.0`, `--release`, zero external dependencies, LTO enabled):
+Measured on the same machine (**Intel Core Ultra 5 250K Plus, Windows amd64**), single-threaded (`GOMAXPROCS=1` for Go, release `opt-level=3`/`lto=fat`/`strip=symbols` on `rustc 1.98.0` for Rust, `go1.27.4` for Go), verifying byte-for-byte SVG and `--convert` parity outside the timed region:
 
-- **Release binary size:** ~902 KB stripped (single self-contained executable).
-- **Peak RSS memory:** ~9.1 MB for typical diagrams (`examples/transfer.tgw`), ~11.0 MB even when emitting a 3.8 MB / 10,000-cycle bus SVG.
-- **CLI end-to-end latency** (including process startup and file I/O): ~0.53 ms for `examples/transfer.tgw`, ~5.35 ms for a 10,000-cycle bus (3.8 MB SVG).
+- **Stripped binary size (Windows amd64):** Go v1.0.0 `2,847,744 B` (~2.72 MiB) vs. Rust v0.3.0 `872,960 B` (~852.5 KiB) — Go is **3.26× larger** due to the embedded Go runtime and GC.
+- **Hot-buffer `memcpy` calibration (359,042-byte `bus_1k` SVG, 101 batches):** Go `copy(dst, src)` median **4.74 µs** (p95 5.00 µs, 0 allocs/op) vs. Rust `copy_from_slice` median **5.66 µs** (p95 7.11 µs). Because emitting 359 KB of SVG is bounded by memory bandwidth, a suite-wide 100× speedup over Rust v0.3.0 is not physically achievable; instead, Go v1.0.0 matches or outperforms Rust v0.3.0 across all one-shot and `--convert` workloads and renders every retained `Diagram` with **0 allocs/op, 0 B/op**.
+- **Fresh-process CLI-to-file latency & RSS:** On Windows amd64, Go adds ~1.8–2.1 ms of runtime startup (`15.3–16.4 ms` vs. Rust `13.3–15.1 ms`, **0.86×–0.92×**) and higher process working set (~16.7 MiB vs. ~8.2 MiB). For high-volume rendering, embed the `tgw` Go package in-process.
 
-`cargo run --locked --release --example long_wave` (warmed output buffer, 200 samples, median):
+### Rust v0.3.0 vs. Go v1.0.0 (same host, single-threaded, ratio = Rust / Go, >1× means Go faster)
 
-| Workload | SVG size | One-shot | Retained `Diagram` | Speedup vs. v0.2 |
-| --- | ---: | ---: | ---: | ---: |
-| `clock 10,000 cycles` | 2,075 B | 7.3 µs | 0.5 µs | 2.6× / 2.8× |
-| `held 10,000 cycles` | 1,652 B | 7.2 µs | 0.4 µs | 2.6× / 2.8× |
-| `bus 1,000 values` | 359,042 B | 95.5 µs | 82.7 µs | 2.7× / 2.9× |
-| `bus 10,000 values, 20 visible` | 7,891 B | 69.1 µs | 1.7 µs | 1.2× / 4.9× |
-| `ASM` example | 5,830 B | 6.2 µs | 1.6 µs | 1.8× / 3.8× |
-| `HLS` example | 12,791 B | 6.8 µs | 3.0 µs | 1.9× / 2.3× |
-| `gate netlist` example | 4,318 B | 3.7 µs | 0.8 µs | 1.7× / 3.4× |
+**One-shot (warmed caller-owned output buffer) and retained `Diagram` (reused storage):**
 
-Stress workloads (one-shot / retained medians, zero external dependencies):
+| Workload | SVG bytes | Rust one-shot | Go one-shot (warm) | Ratio | Go allocs (warm) | Go one-shot (fresh) | Rust retained | Go retained | Retained ratio | Go retained allocs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `clock 10,000 cycles` | 2,075 | 8.3 µs | **2.39 µs** | **3.47×** | 5 (2,032 B) | 2.76 µs | 0.8 µs | **0.46 µs** | **1.74×** | 0 (0 B) |
+| `held 10,000 cycles` | 1,652 | 8.1 µs | **2.81 µs** | **2.88×** | 5 (2,032 B) | 3.12 µs | 0.7 µs | **0.43 µs** | **1.63×** | 0 (0 B) |
+| `bus 1,000 values` | 359,042 | 212.6 µs | **180.12 µs** | **1.18×** | 6 (42,992 B) | 244.26 µs | 129.7 µs | 139.17 µs | 0.93× | 0 (0 B) |
+| `bus 10,000 values, 20 visible` | 7,891 | 74.1 µs | **8.58 µs** | **8.64×** | 7 (3,200 B) | 9.79 µs | 2.6 µs | 2.74 µs | 0.95× | 0 (0 B) |
+| `clock 100,000 cycles` | 2,085 | 82.7 µs | **19.57 µs** | **4.22×** | 5 (2,032 B) | 19.95 µs | 0.72 µs | **0.62 µs** | **1.16×** | 0 (0 B) |
+| `clock 100,000 cycles, node=A` | 2,085 | 478.5 µs | **19.69 µs** | **24.30×** | 8 (2,136 B) | 20.35 µs | 0.76 µs | **0.63 µs** | **1.21×** | 0 (0 B) |
+| `ASM` example | 5,830 | 8.9 µs | **8.88 µs** | **1.00×** | 52 (12,304 B) | 9.30 µs | 1.7 µs | 2.35 µs | 0.72× | 0 (0 B) |
+| `HLS` example | 12,791 | 8.5 µs | 8.58 µs | 0.99× | 59 (9,496 B) | 10.37 µs | 3.1 µs | 4.18 µs | 0.74× | 0 (0 B) |
+| `gate netlist` example | 4,318 | 5.0 µs | **3.89 µs** | **1.29×** | 33 (5,352 B) | 4.70 µs | 0.9 µs | 1.38 µs | 0.65× | 0 (0 B) |
 
-| Workload | SVG size | Latency | Speedup vs. v0.2 | Throughput |
-| --- | ---: | ---: | ---: | ---: |
-| Wave: 100,000-cycle clock | 2,085 B | 66.6 µs | 2.7× | ~15,000 /s |
-| Wave: 10,000-cycle bus | 3,807,551 B | 1.13 ms | 2.7× | ~887 /s (~3.4 GB/s SVG) |
-| Wave: 32 lanes × 500 cycles | 2,520,595 B | 910 µs | 2.5× | ~1,100 /s (~2.8 GB/s SVG) |
-| ASM: 128 states with branches | 424,762 B | 385 µs / 136 µs | 2.0× / 3.6× | 2,596 / 7,355 /s |
-| HLS: 40 cycles × 6 ops (240 ops) | 711,027 B | 518 µs / 190 µs | 2.9× / 2.7× | 1,930 / 5,275 /s |
-| GTL: 240-gate DAG | 313,616 B | 650 µs / 86 µs | 3.9× / 3.1× | 1,539 / 11,678 /s |
+**Canonical formatting (`--convert` / `tgw.ToTGW`):**
 
-Reproduce local timing and SVG size numbers with:
+| Workload | Output bytes | Rust v0.3.0 | Go v1.0.0 | Ratio | Go allocs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `clock 10,000 cycles` | 10,012 | 10.43 µs | **2.75 µs** | **3.79×** | 5 (11,936 B) |
+| `held 10,000 cycles` | 10,013 | 13.65 µs | **2.74 µs** | **4.98×** | 5 (11,936 B) |
+| `bus 1,000 values` | 1,012 | 1.88 µs | **0.71 µs** | **2.65×** | 5 (2,848 B) |
+| `bus 10,000 values, 20 visible` | 10,030 | 14.71 µs | **3.96 µs** | **3.71×** | 6 (12,080 B) |
+| `clock 100,000 cycles` | 100,012 | 136.92 µs | **24.27 µs** | **5.64×** | 5 (108,192 B) |
+| `clock 100,000 cycles, node=A` | 100,021 | 138.05 µs | **24.32 µs** | **5.68×** | 5 (108,192 B) |
+| `ASM` example | 163 | 2.45 µs | **1.78 µs** | **1.38×** | 12 (4,096 B) |
+| `HLS` example | 139 | 2.36 µs | **1.98 µs** | **1.19×** | 17 (5,520 B) |
+| `gate netlist` example | 72 | 1.51 µs | **0.98 µs** | **1.54×** | 14 (2,288 B) |
+
+*Note on regressions:* Go is slower than Rust v0.3.0 on retained `ASM`/`HLS`/`GTL` emit (`0.65×–0.74×`), retained `bus_1k`/`bus_10k_vis20` (`0.93×–0.95×`), fresh-process CLI startup (`0.86×–0.92×`), binary size (`3.26×` larger), and process RSS (~2×). The largest wins are on sparse-node long clocks (`clock_100k_nodeA` **24.30×**, computing only requested node origins instead of all 100k symbols), cropped dense buses (`bus_10k_vis20` **8.64×**, fast-skipping offscreen spans), and `--convert` (**1.19×–5.68×**).
+
+Reproduce local Go timing, allocations, and optional Rust byte-parity checks with:
 
 ```sh
+# Pure Go benchmark harness (no Rust required)
+go run ./examples/long_wave -mode=all
+
+# Go testing benchmarks with allocation counts
+GOMAXPROCS=1 go test -run='^$' -bench='Benchmark(OneShotWarmBuf|OneShotFreshBuf|Retained|Convert|MemcpyCalibration359k)' -benchmem .
+
+# Optional: compare directly against the Rust v0.3.0 reference (commit 222aeec)
+cargo build --locked --release
+go run ./examples/long_wave -mode=all -rust-bin ./target/release/tgw -require-rust
 cargo run --locked --release --example long_wave
 ```
 
 ## Library
 
-Use the Rust library for in-process SVG rendering, or the [CLI from another language or an AI agent](#use-from-other-languages-and-ai-agents). Both use the same parser, layout, and SVG writers for all four diagram types; callers supply the description, not coordinates or wire routes.
+Use the Go library (`github.com/eaSyMaxSU/TheGreatWave`) for in-process SVG rendering, or the [CLI from another language or an AI agent](#use-from-other-languages-and-ai-agents). Both use the same pure-Go parser, layout, and SVG writers for all four diagram types; callers supply the description, not coordinates or wire routes.
 
-The library provides one-shot rendering and a reusable `Diagram`. The CLI uses these same implementations. Parsed models, layout geometry, and drawing primitives stay private so applications do not depend on routing internals. There is no public graph-builder, Python binding, JavaScript binding, or JSON protocol.
+The library provides one-shot rendering and a reusable `*tgw.Diagram`. The CLI uses these same implementations. Parsed models, layout geometry, and drawing primitives live under `internal/` so applications do not depend on routing internals. There is no public graph-builder, Python binding, JavaScript binding, or JSON protocol.
 
-```rust
-let svg = tgw::render("@wvf\nclk: P...\ndata: x3.4 => ready done")?;
-let mut buffer = Vec::new();
-tgw::render_into("@wvf\nclk: p...", &mut buffer)?;
-let editable = tgw::to_tgw("clk: p...")?;
-# Ok::<(), tgw::Error>(())
+```go
+svg, err := tgw.Render("@wvf\nclk: P...\ndata: x3.4 => ready done")
+var buf []byte
+err = tgw.RenderInto("@wvf\nclk: p...", &buf)
+canonical, err := tgw.ToTGW("clk: p...")
 ```
 
-| Function | Result | Use |
+| Function / Type | Signature / Value | Use |
 | --- | --- | --- |
-| `render(source)` | `Result<String, Error>` | One compact, light SVG. |
-| `render_into(source, out)` | `Result<(), Error>` | The same SVG in a reusable `Vec<u8>`. |
-| `render_opts(source, out, indent)` | `Result<(), Error>` | Light SVG with `u8` indentation; 0 is compact. |
-| `render_themed(source, out, indent, scheme)` | `Result<(), Error>` | SVG with a `&'static scheme::Scheme`, including `LIGHT` and `DARK`. |
-| `to_tgw(source)` | `Result<String, Error>` | Canonical source, not SVG or a translation to another diagram type. |
-| `Diagram::parse(source)` | `Result<Diagram, Error>` | Owned parsed source with lazily cached layout for repeated rendering. |
+| `tgw.Render` | `func(source string) (string, error)` | One compact, light SVG. |
+| `tgw.RenderInto` | `func(source string, out *[]byte) error` | The same SVG in a reusable `[]byte`. |
+| `tgw.RenderOpts` | `func(source string, out *[]byte, indent uint8) error` | Light SVG with `uint8` indentation; 0 is compact. |
+| `tgw.RenderThemed` | `func(source string, out *[]byte, indent uint8, s *Scheme) error` | SVG with a `*tgw.Scheme`, including `&tgw.Light` and `&tgw.Dark`. |
+| `tgw.ToTGW` | `func(source string) (string, error)` | Canonical source, not SVG or a translation to another diagram type. |
+| `tgw.Parse` | `func(source string) (*Diagram, error)` | Owned parsed diagram with lazily cached, palette-independent layout. |
+| `tgw.TextWidth` | `func(s string, size float64) float64` | Estimated advance width matching layout metrics. |
+| `tgw.Light`, `tgw.Dark` | `tgw.Scheme` (`scheme.Scheme`) | Built-in light and dark palettes. |
+| `tgw.Version` | `const Version = "1.0.0"` | Package and CLI version string. |
 
-`render`, `render_into`, and `to_tgw` accept all four pictures. `render_opts` indents the SVG. `render_themed` takes `scheme::LIGHT` or `scheme::DARK`. `render` and `render_opts` always write `scheme::LIGHT`, which is also the palette of a saved file. On error the output buffer is cleared. Invalid paths, excessive nesting, non-finite timing, and out-of-range geometry return `Error` with a byte offset and a message.
+`Render`, `RenderInto`, and `ToTGW` accept all four pictures. `RenderOpts` indents the SVG. `RenderThemed` takes `&tgw.Light`, `&tgw.Dark`, or a custom `*tgw.Scheme`. `Render` and `RenderOpts` always write the default light palette. On error (including invalid UTF-8 or a delayed wave layout error after a successful `Parse`), `*out` is cleared to an empty slice. Invalid paths, excessive nesting, non-finite timing, and out-of-range geometry return `*tgw.Error` with a byte `Offset` and `Message`.
 
-### Add the library to a Rust application
+> **Migrating from Rust v0.3.0:** `v1.0.0` is a standalone Go module, not a drop-in Rust crate. Every capability of `src/lib.rs` (`render`, `render_into`, `render_opts`, `render_themed`, `to_tgw`, `Diagram::parse`, `scheme::LIGHT`/`DARK`, `text_width`, structured `Error`) maps directly to `package tgw` with byte-identical SVG output. Rust applications that need the original crate can pin tag `v0.3.0` (commit `222aeec`) in `Cargo.toml`.
 
-The package is not published to crates.io (`publish = false`). Use a Git dependency, or a path dependency when the repository is checked out beside your application:
+### Add the library to a Go application
 
-```toml
-[dependencies]
-tgw = { git = "https://github.com/eaSyMaxSU/TheGreatWave" }
-# Local alternative (use this instead of the Git dependency):
-# tgw = { path = "../TheGreatWave" }
+```sh
+go get github.com/eaSyMaxSU/TheGreatWave@v1.0.0
 ```
 
-For reproducible builds, commit your application's `Cargo.lock`; a Git dependency can also be pinned with `rev` or `tag` (for example `tag = "v0.3.0"`). The crate has zero external dependencies. The repository's `rust-toolchain.toml` selects a compiler for this checkout, not for downstream applications; use a compatible Rust toolchain in your application too.
+The module requires Go 1.27.4 or newer, has zero external dependencies, and builds with `CGO_ENABLED=0`.
 
 This complete program reads a source file, writes an SVG, and writes a separately named canonical source file:
 
-```rust
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = std::fs::read_to_string("handshake.tgw")?;
-    let svg = tgw::render(&source)?;
-    std::fs::write("handshake.svg", svg)?;
+```go
+package main
 
-    let canonical = tgw::to_tgw(&source)?;
-    std::fs::write("handshake.formatted.tgw", canonical)?;
-    Ok(())
+import (
+	"log"
+	"os"
+
+	tgw "github.com/eaSyMaxSU/TheGreatWave"
+)
+
+func main() {
+	raw, err := os.ReadFile("handshake.tgw")
+	if err != nil {
+		log.Fatal(err)
+	}
+	source := string(raw)
+
+	svg, err := tgw.Render(source)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile("handshake.svg", []byte(svg), 0o644); err != nil {
+		log.Fatal(err)
+	}
+
+	canonical, err := tgw.ToTGW(source)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile("handshake.formatted.tgw", []byte(canonical), 0o644); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
 ### Render any of the four diagram types
 
-No per-diagram API or manual layout is needed. This complete example reuses one output buffer and writes four standalone SVGs:
+No per-diagram API or manual layout is needed. This example reuses one output buffer and writes four standalone SVGs:
 
-```rust
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let diagrams = [
-        ("timing.svg", "@wvf\nclk: P...\ndata: x3.x => payload\n"),
-        ("controller.svg", "@asm\nidle:\n  ? start\n    0 idle\n    1 done\ndone:\n  valid=1\n"),
-        ("schedule.svg", "@hls\n0:\n  + a b -> sum\n1:\n  * sum c -> result\n"),
-        ("gates.svg", "@gtl\nand enable valid -> select\nmux select a b -> y\n"),
-    ];
-    let mut svg = Vec::new();
-    for (path, source) in diagrams {
-        tgw::render_into(source, &mut svg)?;
-        std::fs::write(path, &svg)?;
-    }
-    Ok(())
+```go
+diagrams := []struct{ path, source string }{
+	{"timing.svg", "@wvf\nclk: P...\ndata: x3.x => payload\n"},
+	{"controller.svg", "@asm\nidle:\n  ? start\n    0 idle\n    1 done\ndone:\n  valid=1\n"},
+	{"schedule.svg", "@hls\n0:\n  + a b -> sum\n1:\n  * sum c -> result\n"},
+	{"gates.svg", "@gtl\nand enable valid -> select\nmux select a b -> y\n"},
+}
+var svg []byte
+for _, item := range diagrams {
+	if err := tgw.RenderInto(item.source, &svg); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile(item.path, svg, 0o644); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
@@ -670,54 +719,65 @@ Display the output with `<img src="timing.svg" alt="Clock and payload timing">`,
 
 ### Reuse a buffer and choose a palette
 
-All buffer-writing APIs clear the supplied `Vec<u8>` before rendering; they replace its contents rather than append another document. Reuse the allocation when rendering several diagrams:
+All buffer-writing APIs clear `*out` before rendering; they replace its contents rather than append another document. Reuse the backing slice when rendering several diagrams:
 
-```rust
-fn main() -> Result<(), tgw::Error> {
-    let source = "@gtl\nxor a b -> result\n";
-    let mut svg = Vec::new();
+```go
+source := "@gtl\nxor a b -> result\n"
+var svg []byte
 
-    tgw::render_into(source, &mut svg)?; // Compact, light SVG.
-    tgw::render_opts(source, &mut svg, 2)?; // Indented, light SVG.
-    tgw::render_themed(source, &mut svg, 0, &tgw::scheme::DARK)?;
-    assert!(svg.starts_with(b"<svg"));
-    Ok(())
+if err := tgw.RenderInto(source, &svg); err != nil { // Compact, light SVG.
+	log.Fatal(err)
+}
+if err := tgw.RenderOpts(source, &svg, 2); err != nil { // Indented, light SVG.
+	log.Fatal(err)
+}
+if err := tgw.RenderThemed(source, &svg, 0, &tgw.Dark); err != nil {
+	log.Fatal(err)
 }
 ```
 
-The CLI writes light SVGs. Use `render_themed` in an application when you need a dark SVG export.
+The CLI writes light SVGs. Use `RenderThemed` in an application when you need a dark SVG export or a custom palette.
 
 ### Parse once and reuse layout
 
-Retain a `Diagram` when rendering the same source repeatedly or in several palettes. The first render computes layout; subsequent renders reuse it. Each call still writes a fresh SVG into the caller's buffer. The diagram owns its data, can be shared across threads with `Arc<Diagram>`, and does not retain the caller's output buffer.
+Retain a `*tgw.Diagram` when rendering the same source repeatedly or in several palettes. The first render computes layout once (via `sync.Once`); subsequent renders reuse it with zero allocations into a warmed caller buffer. A `*tgw.Diagram` owns its data, is safe for concurrent goroutines using separate destination buffers, and does not retain caller buffers.
 
-```rust
-fn main() -> Result<(), tgw::Error> {
-    let diagram = tgw::Diagram::parse("@gtl\nxor a b -> result\n")?;
-    let mut svg = Vec::new();
-    diagram.render_into(&mut svg)?;
-    diagram.render_themed(&mut svg, 0, &tgw::scheme::DARK)?;
-    diagram.render_opts(&mut svg, 2)?; // Reuse layout for an indented light SVG.
-    let canonical = diagram.to_tgw();
-    assert!(canonical.starts_with("@gtl"));
-    Ok(())
+```go
+diagram, err := tgw.Parse("@gtl\nxor a b -> result\n")
+if err != nil {
+	log.Fatal(err)
 }
+var svg []byte
+if err := diagram.RenderInto(&svg); err != nil {
+	log.Fatal(err)
+}
+if err := diagram.RenderThemed(&svg, 0, &tgw.Dark); err != nil {
+	log.Fatal(err)
+}
+if err := diagram.RenderOpts(&svg, 2); err != nil { // Reuse layout for indented light SVG.
+	log.Fatal(err)
+}
+canonical := diagram.ToTGW()
+_ = canonical
 ```
 
-Create a new `Diagram` when source changes. Parsing does not validate every timing geometry constraint; check the render result too. Both parse and render errors use byte offsets into the original source, including a leading UTF-8 BOM. A failed render clears the output buffer.
+Create a new `*tgw.Diagram` when source changes. Parsing does not validate every timing geometry constraint; check the render result too. Both parse and render errors use byte offsets into the original source, including a leading UTF-8 BOM. A failed render clears `*out`.
 
 ### Handle diagnostics
 
-Library errors expose `offset` (a byte offset into the input, not a character index) and `message`. This matters for UTF-8 names: do not treat a byte offset as a column number without accounting for the preceding text.
+Library errors return `*tgw.Error` exposing `Offset` (a byte offset into the input, not a rune index) and `Message`. This matters for UTF-8 names: do not treat a byte offset as a column number without accounting for the preceding text.
 
-```rust
-fn main() {
-    let source = "@gtl\nnot a b -> y\n"; // NOT takes only one input.
-    match tgw::render(source) {
-        Ok(svg) => println!("{svg}"),
-        Err(error) => eprintln!("byte {}: {}", error.offset, error.message),
-    }
+```go
+source := "@gtl\nnot a b -> y\n" // NOT takes only one input.
+svg, err := tgw.Render(source)
+if err != nil {
+	var terr *tgw.Error
+	if errors.As(err, &terr) {
+		fmt.Fprintf(os.Stderr, "byte %d: %s\n", terr.Offset, terr.Message)
+	}
+	os.Exit(1)
 }
+fmt.Println(svg)
 ```
 
 Use the CLI when you want ready-made `path:line:column` diagnostics. Embed the library when your application needs the SVG string, custom diagnostics, or direct control over the output buffer and palette.
@@ -750,46 +810,47 @@ For agent tool calls:
 2. Render once. Treat exit status 1 as a failed render, and use stderr to correct the source before retrying. Do not treat partial or empty stdout as a successful SVG.
 3. Optionally use `--convert` to save canonical source alongside the SVG. Conversion is not a replacement for rendering: some timing geometry is validated during rendering.
 
-Rendering and formatting APIs do no file I/O and start no background threads. They are synchronous, so move large renders off an application's UI or async executor thread. Services accepting generated or untrusted input should impose input-size, concurrency, and execution limits; the diagram-specific caps are not a general resource budget. Use the built-in palettes unless custom paint values come from trusted application code.
+Rendering and formatting APIs do no file I/O and start no background goroutines. They are synchronous, so keep heavy renders off latency-sensitive request handlers or apply caller budgets. Services accepting generated or untrusted input should impose input-size, concurrency, and execution limits; the diagram-specific caps are not a general resource budget. Use the built-in palettes unless custom paint values come from trusted application code.
 
 ### Performance and maintenance
 
-Use `Diagram` to reuse parsing and layout, retain the output buffer to reuse its allocation, and keep indentation at 0 unless people need to read the SVG markup. The source-taking convenience functions still parse and lay out each call. Retaining a diagram uses memory for its model and layout until it is dropped; cache final SVG bytes instead when no further renders are needed.
+Use `*tgw.Diagram` to reuse parsing and layout, retain the `[]byte` output buffer to reuse its allocation (0 allocs/op on retained renders), and keep indentation at 0 unless people need to read the SVG markup. The source-taking convenience functions still parse and lay out each call. Retaining a diagram uses memory for its model and layout until garbage-collected; cache final SVG bytes instead when no further renders are needed.
 
-Long repeated clocks and held levels have compact output, and `@bounds` limits visible timing geometry. Cropping does not make reading and parsing the input free. Measure both runtime and SVG size with the existing benchmark:
+Long repeated clocks and held levels have compact output, and `@bounds` limits visible timing geometry. Cropping does not make reading and parsing the input free. Measure both runtime and SVG size with the benchmark harness:
 
 ```sh
-cargo run --locked --release --example long_wave
+go run ./examples/long_wave -mode=all
 ```
 
-This benchmark compares one-shot rendering with warmed retained layouts for timing, ASM, HLS, and gate diagrams. When changing shared rendering code, run the checks in [Checks](#checks). Preserve the same SVG behavior across CLI and library callers, and use the fixture tests plus browser inspection for readability; performance measurements alone cannot detect crossed wires or clipped labels.
+This harness compares one-shot warm/fresh rendering, retained layouts, and `--convert` for timing, ASM, HLS, and gate diagrams. When changing shared rendering code, run the checks in [Checks](#checks). Preserve the same SVG behavior across CLI and library callers, and use the fixture tests plus browser inspection for readability; performance measurements alone cannot detect crossed wires or clipped labels.
 
 ## Builds
 
-`tgw` is a pure Rust crate with zero external dependencies and no optional feature flags.
+`tgw` is a pure Go module with zero external dependencies, zero `unsafe`, and `CGO_ENABLED=0` static/self-contained builds.
 
 ```sh
-cargo build --locked --release
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
 ```
 
-`rust-toolchain.toml` pins the compiler.
+`go.mod` pins Go `1.27.4` (and `.github/workflows/release.yml` pins `GO_VERSION: "1.27.4"`). Conservative ISA settings (`GOAMD64=v1`, `GOARM64=v8.0`, `GOARM=7`) are used for all release binaries so they run on baseline CPUs without requiring newer instruction-set extensions.
 
-The release workflow builds, tests, and packages five targets with `--locked`:
-
-- `x86_64-unknown-linux-gnu` (Linux x86_64)
-- `aarch64-unknown-linux-musl` (Raspberry Pi / Linux ARM64, statically linked, tested under QEMU)
-- `armv7-unknown-linux-musleabihf` (Raspberry Pi / Linux ARMv7 hard-float, statically linked, tested under QEMU)
-- `aarch64-apple-darwin` (macOS Apple Silicon)
-- `x86_64-pc-windows-msvc` (Windows x86_64, statically linked C runtime)
-
-Run the **Release** workflow with a new tag such as `v0.3.0`, or push a `v*` tag; the tag must match the package version in `Cargo.toml`. Only after all targets pass does it publish the archives and `SHA256SUMS` to GitHub Releases. The packager smoke-tests the copied executable outside the source tree.
+Run the **Release** workflow with a new tag such as `v1.0.0`, or push a `v*` tag; the tag must match `const Version` in `tgw.go`. The workflow verifies tests (including native `go test -race` on Linux, macOS, and Windows, native 32-bit `GOARCH=386`, and `CGO_ENABLED=0` cross-compilation of all 18 Linux/Windows/Darwin targets listed by `go tool dist list`), builds all 7 release targets, runs QEMU tests for ARM64/ARMv7 Linux, smoke-tests extracted binaries outside the source tree, and publishes the archives plus `SHA256SUMS` to GitHub Releases.
 
 ## Platforms
 
-- **Raspberry Pi (64-bit & 32-bit Linux).** Prebuilt static musl binaries (`aarch64-unknown-linux-musl` for Pi 3/4/5/Zero 2 W on 64-bit OS, and `armv7-unknown-linux-musleabihf` for Pi 2/3/4/Zero 2 W on 32-bit Raspberry Pi OS) have zero shared library dependencies and work across Raspberry Pi OS Bullseye/Bookworm/Trixie, Ubuntu, Alpine, Arch Linux ARM, and DietPi. Building natively on a Pi with `cargo build --release` requires only Rust and minimal RAM.
-- **Linux x86_64.** The release binary is built on Ubuntu 22.04 (glibc 2.35 baseline) with no GUI or external system library dependencies.
-- **macOS.** Native Apple Silicon (`aarch64-apple-darwin`) binary, macOS 15 or newer.
-- **Windows.** Native x86_64 (`x86_64-pc-windows-msvc`) binary with the C runtime statically linked. CRLF sources render the same picture as LF.
+Cross-compilation proves that Go produces a binary for a target; it does **not** prove native runtime compatibility or performance. The table below records the actual verification level for each first-class target (OS/kernel/CPU minimums follow [Go's Minimum Requirements](https://go.dev/wiki/MinimumRequirements) for Go 1.27):
+
+| Target | Release archive | Local v1.0.0 release host (Windows amd64) | GitHub Actions Release CI | Minimum OS / Kernel / CPU |
+| --- | --- | --- | --- | --- |
+| `linux/amd64` | `tgw-v1.0.0-linux-amd64.tar.gz` | **build-only** | **native-tested** (`ubuntu-22.04`, `-race`) | Linux kernel 3.2+, x86-64 (`GOAMD64=v1`), static binary |
+| `linux/arm64` | `tgw-v1.0.0-linux-arm64.tar.gz` | **build-only** | **emulator-tested** (`qemu-aarch64`) | Linux kernel 3.2+, ARMv8.0-A (`GOARM64=v8.0`), static binary (Raspberry Pi 3/4/5/Zero 2 W 64-bit) |
+| `linux/arm` (`GOARM=7`) | `tgw-v1.0.0-linux-armv7.tar.gz` | **build-only** | **emulator-tested** (`qemu-arm`, 32-bit) | Linux kernel 3.2+, ARMv7 hard-float (`GOARM=7`), static binary (Raspberry Pi 2/3/4/Zero 2 W 32-bit) |
+| `windows/amd64` | `tgw-v1.0.0-windows-amd64.zip` | **native-tested** (full suite + CLI smoke) | **native-tested** (`windows-2022`, `-race`) | Windows 10 / Server 2016+, x86-64 (`GOAMD64=v1`) |
+| `windows/arm64` | `tgw-v1.0.0-windows-arm64.zip` | **build-only** | **build-only** | Windows 10 / 11 ARM64 (`GOARM64=v8.0`) |
+| `darwin/amd64` | `tgw-v1.0.0-darwin-amd64.tar.gz` | **build-only** | **build-only** | macOS 12 Monterey+, x86-64 (`GOAMD64=v1`) |
+| `darwin/arm64` | `tgw-v1.0.0-darwin-arm64.tar.gz` | **build-only** | **native-tested** (`macos-15`, `-race`) | macOS 12 Monterey+, ARM64 (`GOARM64=v8.0`) |
+
+Additionally, `windows/386` (32-bit arithmetic & bounds checks via WoW64) is **native-tested** locally and in CI, and the remaining 10 `linux/*` targets in `go tool dist list` (`386`, `loong64`, `mips`, `mips64`, `mips64le`, `mipsle`, `ppc64`, `ppc64le`, `riscv64`, `s390x`) are **build-only** verified under `CGO_ENABLED=0`. Raspberry Pi hardware smoke testing is recommended when deploying on real Pi boards; emulator testing does not replace native hardware verification. CRLF sources render the same picture as LF on every platform.
 
 ## Troubleshooting
 
@@ -807,22 +868,36 @@ When reporting a problem, include `tgw --version`, your OS/architecture, the exa
 
 ## Checks
 
+Primary pure-Go checks (no Rust required):
+
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+CGO_ENABLED=0 go vet ./...
+GOOS=linux GOARCH=arm GOARM=7 go vet ./...
+CGO_ENABLED=0 go test -count=1 ./...
+CGO_ENABLED=1 go test -race -count=1 ./...   # on platforms with a C compiler
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
+```
+
+Fuzzing (both malformed inputs and structured grammar-valid variations):
+
+```sh
+go test -fuzz=FuzzDiagram -fuzztime=10s .
+go test -fuzz=FuzzGrammarValid -fuzztime=10s .
+```
+
+### Reproducing the Rust v0.3.0 reference (`222aeec`)
+
+The Rust v0.3.0 source (`src/`, `Cargo.toml`, `Cargo.lock`, `tests/*.rs`, `examples/long_wave.rs`) is kept intact in this repository so differential parity and Rust-vs-Go benchmark comparisons remain reproducible (or check out tag `v0.3.0` / commit `222aeec` directly):
+
+```sh
 cargo test --locked
-cargo test --locked --release
-cargo doc --locked --no-deps
 cargo build --locked --release
+go test -v -run "TestDifferentialAgainstRustReference|TestBenchmarkWorkloadsParity" .
 ```
 
-`tests/fixtures` holds diagrams and their SVG snapshots. The original eight timing diagrams must render the same picture under CRLF. Further snapshots cover the wave alphabet, fractional ticks, period and phase, markup, Unicode, a cropped bus, SVG paths, an empty diagram, and nested groups. `tests/fixtures/asm/`, `tests/fixtures/hls/`, and `tests/fixtures/gtl/` hold one edge case per file, plus `tests/fixtures/asm.tgw`, `tests/fixtures/hls.tgw`, and `tests/fixtures/gtl.tgw`.
+`tests/fixtures` holds all 71 `.tgw` fixtures and 19 SVG snapshots (plus the 4 examples in `examples/`). The original timing diagrams must render the same picture under CRLF and leading UTF-8 BOM. Further snapshots cover the wave alphabet, fractional ticks, period and phase, markup, Unicode, a cropped bus, SVG paths, an empty diagram, and nested groups. `tests/fixtures/asm/`, `tests/fixtures/hls/`, and `tests/fixtures/gtl/` hold one edge case per file, plus `tests/fixtures/asm.tgw`, `tests/fixtures/hls.tgw`, and `tests/fixtures/gtl.tgw`.
 
-```sh
-UPDATE_SNAPSHOTS=1 cargo test --test render snapshots
-```
-
-Browser QA is optional and uses a Playwright install that is not part of the Rust build:
+Browser QA is optional and uses a Playwright install that is not part of the Go build; pass freshly generated Go SVGs as extra arguments:
 
 ```sh
 node scripts/visual-check.cjs /tmp/tgw-visual
