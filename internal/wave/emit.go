@@ -1,11 +1,12 @@
 package wave
 
 import (
-	"fmt"
 	"math"
 	"math/big"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/scan"
@@ -20,48 +21,64 @@ type evPoint struct {
 	y    float64
 }
 
+type laneNodes struct {
+	origins []nodeOrigin
+	symbols int
+	slots   []scan.Slot
+}
+
 // Layout holds palette-independent wave compilation and canvas measurements
 // produced by ComputeLayout and reused across WriteThemed calls.
 type Layout struct {
-	waves       []*waveOut
-	nodeOrigins [][]nodeOrigin
-	nodeSymbols []int
-	nodeSlots   [][]scan.Slot
-	clocks      []clockKey
-	hatch       bool
-	hasNodes    bool
-	estTotal    int
-	xmax        float64
-	xg          float64
-	width       float64
-	height      int64
-	yhead       int64
-	yh0         int64
-	yf0         int64
+	waves     []waveOut
+	nodes     []laneNodes
+	clocks    []clockKey
+	clocksBuf [2]clockKey
+	hatch     bool
+	estTotal  int
+	xmax      float64
+	xg        float64
+	width     float64
+	height    int64
+	yhead     int64
+	yh0       int64
+	yf0       int64
 }
 
 func computeLayout(doc *Doc) (*Layout, *errs.Error) {
 	n := int64(len(doc.Lanes))
-	waves := make([]*waveOut, len(doc.Lanes))
-	nodeOrigins := make([][]nodeOrigin, len(doc.Lanes))
-	nodeSymbols := make([]int, len(doc.Lanes))
-	nodeSlotsPerLane := make([][]scan.Slot, len(doc.Lanes))
+	waves := make([]waveOut, len(doc.Lanes))
+	var nodes []laneNodes
 	xmax := 0.0
 	winWidth := float64(max(doc.XMaxCfg-doc.XMin, 0))
 
 	for idx := range doc.Lanes {
 		lane := &doc.Lanes[idx]
-		var w *waveOut
+		var slots []scan.Slot
+		var slotErr *scan.SlotError
+		if lane.HasNode {
+			slots, slotErr = scan.NodeSlots(lane.Node)
+		}
+
+		var origins []nodeOrigin
+		symCount := 0
+		w := &waves[idx]
 		switch lane.Body.Kind {
 		case scan.BodyWave:
+			var passSlots []scan.Slot
+			if slotErr == nil {
+				passSlots = slots
+			}
 			var err *errs.Error
-			w, err = compileWindowWithMarkers(
+			origins, symCount, err = compileWindowInto(
+				w,
 				lane.Body.Text,
 				lane.Period,
 				doc.HScale,
 				lane.Phase*2.0+float64(doc.XMin),
 				winWidth,
 				len(lane.Data) > 0,
+				passSlots,
 			)
 			if err != nil {
 				return nil, err
@@ -76,33 +93,27 @@ func computeLayout(doc *Doc) (*Layout, *errs.Error) {
 		}
 
 		if lane.HasNode {
-			slots, slotErr := scan.NodeSlots(lane.Node)
 			if slotErr != nil {
 				return nil, errs.Errorf(lane.NodeAt+slotErr.Rel, "lane %s: %s", laneLabel(lane.Name), slotErr.Message)
 			}
-			var origins []nodeOrigin
-			symCount := 0
-			if lane.Body.Kind == scan.BodyWave {
-				var err *errs.Error
-				origins, symCount, err = selectedNodePositions(lane.Body.Text, lane.Period, doc.HScale, slots)
-				if err != nil {
-					return nil, err
-				}
-			}
 			count := len(slots)
 			var extent float64
-			if w != nil {
+			if w.hasWave {
 				extra := max(count-symCount, 0)
 				extent = float64(w.length) + float64(extra)*lane.Period*float64(doc.HScale)*2.0
 			} else {
 				extent = float64(count) * lane.Period * float64(doc.HScale) * 2.0
 			}
 			xmax = math.Max(xmax, extent-lane.Phase*2.0-float64(doc.XMin))
-			nodeSlotsPerLane[idx] = slots
-			nodeOrigins[idx] = origins
-			nodeSymbols[idx] = symCount
+			if nodes == nil {
+				nodes = make([]laneNodes, len(doc.Lanes))
+			}
+			nodes[idx] = laneNodes{
+				origins: origins,
+				symbols: symCount,
+				slots:   slots,
+			}
 		}
-		waves[idx] = w
 	}
 
 	xmax = math.Min(math.Max(xmax, 0.0), winWidth)
@@ -155,42 +166,36 @@ func computeLayout(doc *Doc) (*Layout, *errs.Error) {
 	yhead := 12 + yh0 + yh1
 	totalHeight := max(gy+yhead+yf0+yf1+12, 24)
 
-	var clocks []clockKey
+	layout := &Layout{
+		waves:  waves,
+		nodes:  nodes,
+		xmax:   xmax,
+		xg:     xg,
+		width:  totalWidth,
+		height: totalHeight,
+		yhead:  yhead,
+		yh0:    yh0,
+		yf0:    yf0,
+	}
+	clocks := layout.clocksBuf[:0]
 	hatch := false
-	hasNodes := false
-	estBody := 512
+	estBody := 256
 	for idx := range doc.Lanes {
-		estBody += 256
-		if nodeSlotsPerLane[idx] != nil {
-			hasNodes = true
-		}
-		w := waves[idx]
-		if w != nil {
-			estBody += len(w.pats)*384 + len(w.markers)*80
-			dx := fracDX(doc.Lanes[idx].Phase, doc.XMin)
-			end := w.skip + int64(math.Max(math.Ceil((plotWidth-dx)/float64(scan.XS)), 0.0))
-			collectWaveDefs(w.pats, w.skip, end, &hatch, &clocks)
+		estBody += 200
+		w := &waves[idx]
+		if w.hasWave {
+			estBody += len(w.pats)*340 + len(w.markers)*80
+			if w.hasHatch || w.hasClock {
+				dx := fracDX(doc.Lanes[idx].Phase, doc.XMin)
+				end := w.skip + int64(math.Max(math.Ceil((plotWidth-dx)/float64(scan.XS)), 0.0))
+				collectWaveDefs(w.pats, w.skip, end, &hatch, &clocks)
+			}
 		}
 	}
-	estTotal := 2048 + len(doc.Lanes)*16 + len(clocks)*256 + estBody + len(doc.Groups)*192 + 512
-
-	return &Layout{
-		waves:       waves,
-		nodeOrigins: nodeOrigins,
-		nodeSymbols: nodeSymbols,
-		nodeSlots:   nodeSlotsPerLane,
-		clocks:      clocks,
-		hatch:       hatch,
-		hasNodes:    hasNodes,
-		estTotal:    estTotal,
-		xmax:        xmax,
-		xg:          xg,
-		width:       totalWidth,
-		height:      totalHeight,
-		yhead:       yhead,
-		yh0:         yh0,
-		yf0:         yf0,
-	}, nil
+	layout.clocks = clocks
+	layout.hatch = hatch
+	layout.estTotal = 1200 + len(doc.Lanes)*16 + len(clocks)*256 + estBody + len(doc.Groups)*192
+	return layout, nil
 }
 
 func codeNeedsHatch(c code) bool {
@@ -262,12 +267,11 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 	plotWidth := layout.xmax * float64(scan.XS)
 
 	out = out[:0]
-	if cap(out) == 0 {
+	if cap(out) < layout.estTotal {
 		out = make([]byte, 0, layout.estTotal)
 	}
 
-	var stackOffsets [64]int
-	offsets := stackOffsets[:0]
+	var offsets offsetList
 
 	var grid gridSpec
 	hasGrid := false
@@ -276,7 +280,7 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 	}
 
 	out = append(out, `<svg xmlns="http://www.w3.org/2000/svg" class="tgw" role="img" aria-labelledby="`...)
-	offsets = append(offsets, len(out))
+	offsets.push(len(out))
 	out = append(out, `diagram-title" width="`...)
 	out = svgw.AppendF64(out, layout.width)
 	out = append(out, `" height="`...)
@@ -288,7 +292,7 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 	out = append(out, `" overflow="hidden" font-family="Inter, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="12" fill="`...)
 	out = append(out, s.Text...)
 	out = append(out, `" stroke-linejoin="round"><title id="`...)
-	offsets = append(offsets, len(out))
+	offsets.push(len(out))
 	out = append(out, `diagram-title">`...)
 	if doc.Head.HasText {
 		out = svgw.AppendEsc(out, doc.Head.Text)
@@ -306,11 +310,11 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 	}
 	out = append(out, `</desc><defs>`...)
 	if len(doc.Edges) > 0 {
-		out, offsets = writeMarkers(out, offsets, s)
+		out = writeMarkers(out, &offsets, s)
 	}
 	if layout.hatch {
 		out = append(out, `<pattern id="`...)
-		offsets = append(offsets, len(out))
+		offsets.push(len(out))
 		out = append(out, `xh" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="6" height="6" fill="`...)
 		out = append(out, s.HatchFill...)
 		out = append(out, `"/><path d="M-1,1 L1,-1 M0,6 L6,0 M5,7 L7,5" fill="none" stroke="`...)
@@ -318,19 +322,19 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 		out = append(out, `" stroke-width="0.7"/></pattern>`...)
 	}
 	for i, key := range layout.clocks {
-		offsets = append(offsets, len(out)+len(`<pattern id="`))
+		offsets.push(len(out) + len(`<pattern id="`))
 		out = writeClockPattern(out, i, key, s.Ink)
 	}
-	out, offsets = clipRect(out, offsets, "lane-clip", -4.0, -4.0, plotWidth+4.5, float64(scan.YS)+8.0)
-	out, offsets = clipRect(out, offsets, "lane-crop", 0.0, -4.0, plotWidth+0.5, float64(scan.YS)+8.0)
+	out = clipRect(out, &offsets, "lane-clip", -4.0, -4.0, plotWidth+4.5, float64(scan.YS)+8.0)
+	out = clipRect(out, &offsets, "lane-crop", 0.0, -4.0, plotWidth+0.5, float64(scan.YS)+8.0)
 	leftClip := -4.0
 	if doc.XMin > 0 {
 		leftClip = 0.0
 	}
-	out, offsets = clipRect(out, offsets, "plot-clip", leftClip, -4.0, plotWidth-leftClip+0.5, float64(gy)+8.0)
+	out = clipRect(out, &offsets, "plot-clip", leftClip, -4.0, plotWidth-leftClip+0.5, float64(gy)+8.0)
 	if hasGrid {
 		out = append(out, `<pattern id="`...)
-		offsets = append(offsets, len(out))
+		offsets.push(len(out))
 		out = append(out, `gd" width="`...)
 		out = svgw.AppendI64(out, grid.step)
 		out = append(out, `" height="`...)
@@ -358,16 +362,15 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 		out = append(out, `" height="`...)
 		out = svgw.AppendI64(out, grid.height)
 		out = append(out, `" fill="url(#`...)
-		offsets = append(offsets, len(out))
+		offsets.push(len(out))
 		out = append(out, `gd)" stroke="none"/>`...)
 	}
 
 	paint := wavePaint{
-		body:    out,
-		offsets: offsets,
-		clocks:  layout.clocks,
-		hatch:   layout.hatch,
-		scheme:  s,
+		body:   out,
+		clocks: layout.clocks[:len(layout.clocks):len(layout.clocks)],
+		hatch:  layout.hatch,
+		scheme: s,
 	}
 	var stackEvents [8]evPoint
 	events := stackEvents[:0]
@@ -389,7 +392,7 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 		if lane.Phase*2.0+float64(doc.XMin) > 0.0 {
 			clipID = "lane-crop"
 		}
-		paint.pushURLRef(`</text><g clip-path="url(#`, clipID)
+		paint.pushURLRef(&offsets, `</text><g clip-path="url(#`, clipID)
 		paint.body = append(paint.body, `)">`...)
 
 		dx := fracDX(lane.Phase, doc.XMin)
@@ -397,10 +400,10 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 		paint.body = svgw.AppendF64(paint.body, dx)
 		paint.body = append(paint.body, `)">`...)
 
-		w := layout.waves[idx]
-		if w != nil {
+		w := &layout.waves[idx]
+		if w.hasWave {
 			end := w.skip + int64(math.Max(math.Ceil((plotWidth-dx)/float64(scan.XS)), 0.0))
-			paintWave(&paint, w.pats, w.skip, end)
+			paintWave(&paint, &offsets, w.pats, w.skip, end)
 			from := min(w.unseen, len(lane.Data))
 			for i, mx := range w.markers {
 				if mx+dx < 0.0 || mx+dx > plotWidth {
@@ -470,7 +473,7 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 				s,
 			)
 		}
-		if w != nil {
+		if w.hasWave {
 			for _, gx := range w.gaps {
 				if gx >= 0.0 && gx <= plotWidth {
 					paint.body = drawGap(paint.body, gx, s)
@@ -479,45 +482,48 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 		}
 		paint.body = append(paint.body, `</g></g>`...)
 
-		if slots := layout.nodeSlots[idx]; slots != nil {
-			phase := lane.Phase*2.0 + float64(doc.XMin)
-			origins := layout.nodeOrigins[idx]
-			symCount := layout.nodeSymbols[idx]
-			originIdx := 0
-			for pos := range slots {
-				if slots[pos].Skip {
-					continue
-				}
-				var origin float64
-				if originIdx < len(origins) && origins[originIdx].slotIdx == pos {
-					origin = origins[originIdx].origin
-					originIdx++
-				} else {
-					var start float64
-					var extra int
-					if w != nil {
-						start = float64(w.length * scan.XS)
-						if pos > symCount {
-							extra = pos - symCount
-						}
-					} else {
-						extra = pos
+		if layout.nodes != nil {
+			ln := &layout.nodes[idx]
+			if ln.slots != nil {
+				phase := lane.Phase*2.0 + float64(doc.XMin)
+				origins := ln.origins
+				symCount := ln.symbols
+				originIdx := 0
+				for pos := range ln.slots {
+					if ln.slots[pos].Skip {
+						continue
 					}
-					origin = start + float64(scan.XS)*2.0*float64(extra)*lane.Period*float64(doc.HScale)
+					var origin float64
+					if originIdx < len(origins) && origins[originIdx].slotIdx == pos {
+						origin = origins[originIdx].origin
+						originIdx++
+					} else {
+						var start float64
+						var extra int
+						if w.hasWave {
+							start = float64(w.length) * float64(scan.XS)
+							if pos > symCount {
+								extra = pos - symCount
+							}
+						} else {
+							extra = pos
+						}
+						origin = start + float64(scan.XS)*2.0*float64(extra)*lane.Period*float64(doc.HScale)
+					}
+					x := origin - float64(scan.XS)*phase + float64(scan.XLabel)
+					y := float64(idx)*float64(scan.YO) + float64(scan.Y0) + float64(scan.YS)*0.5
+					events = append(events, evPoint{
+						name: ln.slots[pos].Name,
+						x:    x,
+						y:    y,
+					})
 				}
-				x := origin - float64(scan.XS)*phase + float64(scan.XLabel)
-				y := float64(idx)*float64(scan.YO) + float64(scan.Y0) + float64(scan.YS)*0.5
-				events = append(events, evPoint{
-					name: slots[pos].Name,
-					x:    x,
-					y:    y,
-				})
 			}
 		}
 	}
 
-	paint.pushURLRef(`<g clip-path="url(#`, `plot-clip)">`)
-	if err := writeArcs(&paint, doc, events, plotWidth, s); err != nil {
+	paint.pushURLRef(&offsets, `<g clip-path="url(#`, `plot-clip)">`)
+	if err := writeArcs(&paint, &offsets, doc, events, plotWidth, s); err != nil {
 		return nil, err
 	}
 	if doc.HasGaps {
@@ -535,16 +541,16 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 		paint.body = append(paint.body, `</svg>`...)
 	}
 
-	out = svgw.ScopeFixedIDs(paint.body, paint.offsets)
+	out = svgw.ScopeFixedIDs(paint.body, offsets.slice())
 	if indent > 0 {
 		return svgw.Prettify(out, indent), nil
 	}
 	return out, nil
 }
 
-func clipRect(out []byte, offsets []int, id string, x, y, w, h float64) ([]byte, []int) {
+func clipRect(out []byte, offsets *offsetList, id string, x, y, w, h float64) []byte {
 	out = append(out, `<clipPath id="`...)
-	offsets = append(offsets, len(out))
+	offsets.push(len(out))
 	out = append(out, id...)
 	out = append(out, `" clipPathUnits="userSpaceOnUse"><rect x="`...)
 	out = svgw.AppendF64(out, x)
@@ -554,7 +560,7 @@ func clipRect(out []byte, offsets []int, id string, x, y, w, h float64) ([]byte,
 	out = svgw.AppendF64(out, math.Max(w, 0.0))
 	out = append(out, `" height="`...)
 	out = svgw.AppendF64(out, math.Max(h, 0.0))
-	return append(out, `"/></clipPath>`...), offsets
+	return append(out, `"/></clipPath>`...)
 }
 
 func capMargins(c *scan.Cap) (int64, int64) {
@@ -592,20 +598,20 @@ func gridGeom(hscale int32, xmax float64, gy int64) (gridSpec, bool) {
 	}, true
 }
 
-func writeMarkers(body []byte, offsets []int, s *scheme.Scheme) ([]byte, []int) {
+func writeMarkers(body []byte, offsets *offsetList, s *scheme.Scheme) []byte {
 	body = append(body, `<marker id="`...)
-	offsets = append(offsets, len(body))
+	offsets.push(len(body))
 	body = append(body, `arrowhead" viewBox="0 -4 11 8" refX="11" refY="0" markerWidth="8" markerHeight="6" orient="auto" markerUnits="strokeWidth"><path d="M0,-4 L11,0 L0,4 Z" fill="`...)
 	body = append(body, s.Bracket...)
 	body = append(body, `"/></marker><marker id="`...)
-	offsets = append(offsets, len(body))
+	offsets.push(len(body))
 	body = append(body, `arrowtail" viewBox="-11 -4 11 8" refX="-11" refY="0" markerWidth="8" markerHeight="6" orient="auto" markerUnits="strokeWidth"><path d="M0,-4 L-11,0 L0,4 Z" fill="`...)
 	body = append(body, s.Bracket...)
 	body = append(body, `"/></marker><marker id="`...)
-	offsets = append(offsets, len(body))
+	offsets.push(len(body))
 	body = append(body, `tee" viewBox="0 0 2 6" refX="1" refY="3" markerWidth="2" markerHeight="6" orient="auto"><path d="M1,0 L1,6" stroke="`...)
 	body = append(body, s.Bracket...)
-	return append(body, `" stroke-width="2"/></marker>`...), offsets
+	return append(body, `" stroke-width="2"/></marker>`...)
 }
 
 func drawGap(body []byte, x float64, s *scheme.Scheme) []byte {
@@ -693,7 +699,7 @@ type arcLabel struct {
 	text string
 }
 
-func writeArcs(paint *wavePaint, doc *Doc, events []evPoint, plotWidth float64, s *scheme.Scheme) *errs.Error {
+func writeArcs(paint *wavePaint, offsets *offsetList, doc *Doc, events []evPoint, plotWidth float64, s *scheme.Scheme) *errs.Error {
 	if len(doc.Edges) == 0 && len(events) == 0 {
 		return nil
 	}
@@ -734,7 +740,7 @@ func writeArcs(paint *wavePaint, doc *Doc, events []evPoint, plotWidth float64, 
 			if math.Max(a.x, b.x) < 0.0 || math.Min(a.x, b.x) > plotWidth {
 				continue
 			}
-			lx, ly, ok := writeArcPath(paint, edge.Shape, a.x, a.y, b.x, b.y, edge.Label != "", s)
+			lx, ly, ok := writeArcPath(paint, offsets, edge.Shape, a.x, a.y, b.x, b.y, edge.Label != "", s)
 			if !ok {
 				return errs.Errorf(edge.Offset, "%s: unknown connector %s", edgeSentence(edge), edge.Shape)
 			}
@@ -760,33 +766,26 @@ func showNodeLabel(name string) bool {
 	if len(name) == 0 {
 		return false
 	}
-	var first rune
-	count := 0
-	for _, r := range name {
-		if count == 0 {
-			first = r
-		}
-		count++
-		if count >= 2 {
-			return true
-		}
+	first, w := utf8.DecodeRuneInString(name)
+	if w < len(name) {
+		return true
 	}
-	return !(first >= 'A' && first <= 'Z') && !isUnicodeUpper(first)
+	return !isUnicodeUpper(first)
 }
 
 func isUnicodeUpper(r rune) bool {
-	// Match Rust char::is_uppercase.
+	// Match Rust char::is_uppercase (Unicode Uppercase property = Lu | Other_Uppercase).
 	if r < 0x80 {
 		return r >= 'A' && r <= 'Z'
 	}
-	return strings.ToUpper(string(r)) != string(r) && strings.ToLower(string(r)) == string(r)
+	return unicode.IsUpper(r) || unicode.Is(unicode.Other_Uppercase, r)
 }
 
 func laneLabel(name string) string {
 	if strings.TrimSpace(name) == "" {
 		return "unnamed"
 	}
-	return fmt.Sprintf("%q", name)
+	return rustDebugStr(name)
 }
 
 func edgeSentence(edge *scan.Edge) string {
@@ -805,7 +804,7 @@ const (
 	arcTee
 )
 
-func writeArcPath(paint *wavePaint, shape string, x1, y1, x2, y2 float64, labeled bool, s *scheme.Scheme) (float64, float64, bool) {
+func writeArcPath(paint *wavePaint, offsets *offsetList, shape string, x1, y1, x2, y2 float64, labeled bool, s *scheme.Scheme) (float64, float64, bool) {
 	dx := x2 - x1
 	dy := y2 - y1
 	lx := (x1 + x2) / 2.0
@@ -864,17 +863,17 @@ func writeArcPath(paint *wavePaint, shape string, x1, y1, x2, y2 float64, labele
 		paint.body = append(paint.body, s.Bracket...)
 		paint.body = append(paint.body, `;stroke-width:1`...)
 	case arcArrow:
-		paint.pushURLRef(`marker-end:url(#`, `arrowhead);stroke:`)
+		paint.pushURLRef(offsets, `marker-end:url(#`, `arrowhead);stroke:`)
 		paint.body = append(paint.body, s.Bracket...)
 		paint.body = append(paint.body, `;stroke-width:1;fill:none`...)
 	case arcBoth:
-		paint.pushURLRef(`marker-end:url(#`, `arrowhead);`)
-		paint.pushURLRef(`marker-start:url(#`, `arrowtail);stroke:`)
+		paint.pushURLRef(offsets, `marker-end:url(#`, `arrowhead);`)
+		paint.pushURLRef(offsets, `marker-start:url(#`, `arrowtail);stroke:`)
 		paint.body = append(paint.body, s.Bracket...)
 		paint.body = append(paint.body, `;stroke-width:1;fill:none`...)
 	case arcTee:
-		paint.pushURLRef(`marker-end:url(#`, `tee);`)
-		paint.pushURLRef(`marker-start:url(#`, `tee);fill:none;stroke:`)
+		paint.pushURLRef(offsets, `marker-end:url(#`, `tee);`)
+		paint.pushURLRef(offsets, `marker-start:url(#`, `tee);fill:none;stroke:`)
 		paint.body = append(paint.body, s.Bracket...)
 		paint.body = append(paint.body, `;stroke-width:1`...)
 	}
@@ -1070,9 +1069,9 @@ func writeTicks(body []byte, tick *scan.Tick, x0, dx, y float64, count int64, ev
 	if !ok {
 		return body
 	}
-	minimum := max(int64(math.Ceil((tickWidth(tick, count)+10.0)/dx)), (count+9999)/10000, 1)
+	minimum := max(int64(math.Ceil((tickWidth(tick, count)+10.0)/dx)), divCeil64(count, 10_000), 1)
 	// Thin the already selected tick sequence, keeping its phase.
-	mult := max((minimum+period-1)/period, 1)
+	mult := max(divCeil64(minimum, period), 1)
 	stride := satMul64(period, mult)
 	opened := false
 	var labelBuf [64]byte
@@ -1107,6 +1106,13 @@ func writeTicks(body []byte, tick *scan.Tick, x0, dx, y float64, count int64, ev
 		body = append(body, `</g>`...)
 	}
 	return body
+}
+
+func divCeil64(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	return 1 + (a-1)/b
 }
 
 func satMul64(a, b int64) int64 {
@@ -1157,18 +1163,21 @@ func fitsI128(v *big.Int) bool {
 // (index + offset) % every == 0. Fractional `every` values use exact 128-bit
 // rational convergents (matching Rust's i128 tick filter without narrowing to 64-bit).
 func tickFilter(offset, every float64) (int64, int64, bool) {
+	if math.IsNaN(offset) || math.IsInf(offset, 0) || math.IsNaN(every) || math.IsInf(every, 0) {
+		return 0, 0, false
+	}
 	every = math.Abs(every)
 	if every <= 1e-9 {
 		return 0, 1, true
 	}
 	if math.Trunc(every) == every {
 		first := remEuclid(-offset, every)
-		if math.Abs(first-math.Round(first)) > 1e-9 || first > float64(math.MaxUint64) {
+		if !(math.Abs(first-math.Round(first)) <= 1e-9) || first > float64(math.MaxUint64) {
 			return 0, 0, false
 		}
 		f := math.Round(first)
 		var firstI64 int64
-		if f > float64(math.MaxInt64) {
+		if f >= float64(math.MaxInt64) {
 			firstI64 = math.MaxInt64
 		} else {
 			firstI64 = int64(f)
@@ -1188,12 +1197,11 @@ func tickFilter(offset, every float64) (int64, int64, bool) {
 	}
 	qF64, _ := new(big.Float).SetInt(q).Float64()
 	remF := remEuclid(offset, every) * qF64
-	if math.Abs(remF-math.Round(remF)) > 1e-7 {
+	if math.IsNaN(remF) || math.IsInf(remF, 0) || !(math.Abs(remF-math.Round(remF)) <= 1e-7) {
 		return 0, 0, false
 	}
-	remInt, acc := new(big.Float).SetFloat64(math.Round(remF)).Int(nil)
-	_ = acc
-	if !fitsI128(remInt) {
+	remInt, _ := new(big.Float).SetFloat64(math.Round(remF)).Int(nil)
+	if remInt == nil || !fitsI128(remInt) {
 		return 0, 0, false
 	}
 	remainder := new(big.Int).Mod(remInt, p)
@@ -1204,7 +1212,7 @@ func tickFilter(offset, every float64) (int64, int64, bool) {
 		pModQ := new(big.Int).Mod(p, q)
 		inv := new(big.Int).ModInverse(pModQ, q)
 		if inv == nil {
-			inv = bigInverseMod(pModQ, q)
+			return 0, 0, false
 		}
 		k.Mul(remModQ, inv)
 		k.Mod(k, q)
@@ -1248,7 +1256,7 @@ func rationalInterval(value float64) (*big.Int, *big.Int, bool) {
 		}
 		wholeF := math.Floor(rest)
 		whole, _ := new(big.Float).SetFloat64(wholeF).Int(nil)
-		if !fitsI128(whole) {
+		if whole == nil || !fitsI128(whole) {
 			return nil, nil, false
 		}
 		p := new(big.Int).Mul(whole, p1)
@@ -1276,25 +1284,6 @@ func rationalInterval(value float64) (*big.Int, *big.Int, bool) {
 		rest = 1.0 / (rest - wholeF)
 	}
 	return nil, nil, false
-}
-
-func bigInverseMod(value, modulus *big.Int) *big.Int {
-	a := new(big.Int).Set(value)
-	b := new(big.Int).Set(modulus)
-	x := big.NewInt(1)
-	y := big.NewInt(0)
-	tmp := new(big.Int)
-	q := new(big.Int)
-	for b.Sign() != 0 {
-		q.Quo(a, b)
-		tmp.Mul(q, b)
-		a.Sub(a, tmp)
-		a, b = b, a
-		tmp.Mul(q, y)
-		x.Sub(x, tmp)
-		x, y = y, x
-	}
-	return x.Mod(x, modulus)
 }
 
 func modZero(n, every float64) bool {
@@ -1355,18 +1344,69 @@ func writeGroups(body []byte, doc *Doc, yhead int64, s *scheme.Scheme) []byte {
 	return append(body, `</g>`...)
 }
 
+func isAlreadyLower(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x80 {
+			if b >= 'A' && b <= 'Z' {
+				return false
+			}
+		} else {
+			return s == strings.ToLower(s)
+		}
+	}
+	return true
+}
+
 func drawGapString(body []byte, gaps string, nlanes int64, hscale int32, xmin int64, plotWidth float64, s *scheme.Scheme) []byte {
 	if nlanes <= 0 || plotWidth <= 0.0 {
 		return body
 	}
 	scale := float64(hscale) * float64(scan.XS) * 2.0
 	height := nlanes * scan.YO
-	for i, c := range strings.Fields(gaps) {
+	pos := 0
+	n := len(gaps)
+	for i := 0; ; i++ {
+		for pos < n {
+			b := gaps[pos]
+			if b < 0x80 {
+				if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v' {
+					pos++
+					continue
+				}
+				break
+			}
+			r, w := utf8.DecodeRuneInString(gaps[pos:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			pos += w
+		}
+		if pos >= n {
+			break
+		}
+		start := pos
+		for pos < n {
+			b := gaps[pos]
+			if b < 0x80 {
+				if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v' {
+					break
+				}
+				pos++
+				continue
+			}
+			r, w := utf8.DecodeRuneInString(gaps[pos:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			pos += w
+		}
+		c := gaps[start:pos]
 		if c == "." {
 			continue
 		}
 		offset := 0.0
-		if c == strings.ToLower(c) {
+		if isAlreadyLower(c) {
 			offset = 0.5
 		}
 		x := scale*(float64(i)+offset) - float64(xmin)*float64(scan.XS)

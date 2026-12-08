@@ -42,25 +42,173 @@ var waveClass = func() [256]byte {
 
 const dots8 uint64 = 0x2e2e2e2e2e2e2e2e
 
+func readU64LE(s string) uint64 {
+	_ = s[7]
+	return uint64(s[0]) |
+		uint64(s[1])<<8 |
+		uint64(s[2])<<16 |
+		uint64(s[3])<<24 |
+		uint64(s[4])<<32 |
+		uint64(s[5])<<40 |
+		uint64(s[6])<<48 |
+		uint64(s[7])<<56
+}
+
+func trimLeftSpace(s string) string {
+	i := 0
+	n := len(s)
+	for i < n {
+		b := s[i]
+		if b < 0x80 {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v' {
+				i++
+				continue
+			}
+			return s[i:]
+		}
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
+			return s[i:]
+		}
+		i += w
+	}
+	return ""
+}
+
+func trimRightSpace(s string) string {
+	i := len(s)
+	for i > 0 {
+		b := s[i-1]
+		if b < 0x80 {
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v' {
+				i--
+				continue
+			}
+			return s[:i]
+		}
+		r, w := utf8.DecodeLastRuneInString(s[:i])
+		if !unicode.IsSpace(r) {
+			return s[:i]
+		}
+		i -= w
+	}
+	return ""
+}
+
+func scanUnquotedWaveBody(body string) (wave string, spaced bool, arrowPos, semiPos int, ok bool) {
+	n := len(body)
+	if n == 0 || body[0] == '\'' || body[0] == '"' || strings.HasPrefix(body, "path ") {
+		return "", false, -1, -1, false
+	}
+	i := 0
+	waveEnd := 0
+	pendingSpace := false
+	for i < n {
+		for i+32 <= n {
+			w0 := readU64LE(body[i:])
+			w1 := readU64LE(body[i+8:])
+			w2 := readU64LE(body[i+16:])
+			w3 := readU64LE(body[i+24:])
+			if w0 == dots8 && w1 == dots8 && w2 == dots8 && w3 == dots8 {
+				if pendingSpace {
+					spaced = true
+					pendingSpace = false
+				}
+				i += 32
+				waveEnd = i
+				continue
+			}
+			break
+		}
+		for i+8 <= n {
+			w := readU64LE(body[i:])
+			if w == dots8 || scan.Is8Digits(w) {
+				if pendingSpace {
+					spaced = true
+					pendingSpace = false
+				}
+				i += 8
+				waveEnd = i
+				continue
+			}
+			break
+		}
+		if i >= n {
+			break
+		}
+		b := body[i]
+		if b == ';' {
+			return body[:waveEnd], spaced, -1, i, true
+		}
+		if b == '=' && i+1 < n && body[i+1] == '>' {
+			semi := findOutsideSemi(body[i+2:])
+			if semi >= 0 {
+				semi += i + 2
+			}
+			return body[:waveEnd], spaced, i, semi, true
+		}
+		cls := waveClass[b]
+		if cls == 1 {
+			if pendingSpace {
+				spaced = true
+				pendingSpace = false
+			}
+			i++
+			waveEnd = i
+		} else if cls == 2 {
+			pendingSpace = true
+			i++
+		} else {
+			return "", false, -1, -1, false
+		}
+	}
+	return body[:waveEnd], spaced, -1, -1, true
+}
+
+func splitCommentFast(raw string, lineOffset int) (string, string, bool, *errs.Error) {
+	if len(raw) >= 64 && strings.IndexByte(raw, '\'') < 0 && strings.IndexByte(raw, '"') < 0 {
+		hash := strings.IndexByte(raw, '#')
+		if hash < 0 {
+			return raw, "", false, nil
+		}
+		body := strings.TrimRight(raw[hash+1:], "\n\r")
+		body = trimRightSpace(trimLeftSpace(body))
+		return raw[:hash], body, true, nil
+	}
+	return scan.SplitComment(raw, lineOffset)
+}
+
 func parseNative(source string) (*Doc, *errs.Error) {
 	doc := scan.NewDoc()
 	var groups []openGroup
 	var pending []string
 	empty := false
 
-	err := scan.ForEachLineInclusive(source, func(raw string, lineOffset int) *errs.Error {
-		code, comment, hasComment, err := scan.SplitComment(raw, lineOffset)
-		if err != nil {
-			return err
+	offset := 0
+	srcLen := len(source)
+	for offset < srcLen {
+		nl := strings.IndexByte(source[offset:], '\n')
+		var raw string
+		if nl >= 0 {
+			raw = source[offset : offset+nl+1]
+		} else {
+			raw = source[offset:]
 		}
-		trimmedLeft := strings.TrimLeftFunc(code, unicode.IsSpace)
+		lineOffset := offset
+		offset += len(raw)
+
+		code, comment, hasComment, err := splitCommentFast(raw, lineOffset)
+		if err != nil {
+			return nil, err
+		}
+		trimmedLeft := trimLeftSpace(code)
 		trimmedStart := len(code) - len(trimmedLeft)
-		line := strings.TrimRightFunc(trimmedLeft, unicode.IsSpace)
+		line := trimRightSpace(trimmedLeft)
 		if len(line) == 0 {
 			if hasComment {
 				pending = append(pending, comment)
 			}
-			return nil
+			continue
 		}
 		at := lineOffset + trimmedStart
 		remark := scan.Remark{
@@ -71,10 +219,13 @@ func parseNative(source string) (*Doc, *errs.Error) {
 		pending = nil
 
 		if strings.HasPrefix(line, "//") || strings.HasPrefix(line, "/*") {
-			return errs.New(at, "a .tgw comment starts with #")
+			return nil, errs.New(at, "a .tgw comment starts with #")
 		}
-		if strings.HasPrefix(line, "@") {
-			return parseDirective(doc, &groups, &empty, line, at, remark)
+		if line[0] == '@' {
+			if err := parseDirective(doc, &groups, &empty, line, at, remark); err != nil {
+				return nil, err
+			}
+			continue
 		}
 
 		indent := int64(10)
@@ -87,67 +238,103 @@ func parseNative(source string) (*Doc, *errs.Error) {
 			spacer.Trailing = remark.Trailing
 			spacer.HasTrailing = remark.HasTrailing
 			doc.Lanes = append(doc.Lanes, spacer)
-			return nil
+			continue
 		}
 
 		colon := findOutsideColon(line)
 		if colon < 0 {
-			return errs.New(at, "expected name: waveform (or an @directive)")
+			return nil, errs.New(at, "expected name: waveform (or an @directive)")
 		}
-		name, err := scan.Text(strings.TrimSpace(line[:colon]), at)
-		if err != nil {
-			return err
+		nameRaw := trimRightSpace(trimLeftSpace(line[:colon]))
+		name := nameRaw
+		if len(nameRaw) > 0 && (nameRaw[0] == '\'' || nameRaw[0] == '"') {
+			var err *errs.Error
+			name, err = scan.Text(nameRaw, at)
+			if err != nil {
+				return nil, err
+			}
 		}
 		afterColon := colon + 1
 		after := line[afterColon:]
-		afterLeft := strings.TrimLeftFunc(after, unicode.IsSpace)
+		afterLeft := trimLeftSpace(after)
 		bodyPad := len(after) - len(afterLeft)
-		body := strings.TrimRightFunc(afterLeft, unicode.IsSpace)
+		body := trimRightSpace(afterLeft)
 
-		arrowPos, semiPos := findOutsideArrowOrSemi(body)
-		part0 := body
-		var restParts string
-		hasRest := false
-		if semiPos >= 0 {
-			part0 = body[:semiPos]
-			restParts = body[semiPos+1:]
-			hasRest = true
-		}
-
-		part0Left := strings.TrimLeftFunc(part0, unicode.IsSpace)
-		part0TrimStart := len(part0) - len(part0Left)
-		part0Trimmed := strings.TrimRightFunc(part0Left, unicode.IsSpace)
-
-		waveRaw := part0Trimmed
+		var laneBody scan.Body
 		var dataStr string
 		hasData := false
-		if arrowPos >= 0 {
-			rel := arrowPos - part0TrimStart
-			if rel < 0 {
-				rel = 0
+		var restParts string
+		hasRest := false
+		semiPos := -1
+
+		if wave, spaced, arrowPos, sp, ok := scanUnquotedWaveBody(body); ok {
+			semiPos = sp
+			if semiPos >= 0 {
+				restParts = body[semiPos+1:]
+				hasRest = true
 			}
-			waveRaw = part0Trimmed[:rel]
-			dataStr = part0Trimmed[rel+2:]
-			hasData = true
+			if arrowPos >= 0 {
+				endPart0 := len(body)
+				if semiPos >= 0 {
+					endPart0 = semiPos
+				}
+				dataStr = trimRightSpace(body[arrowPos+2 : endPart0])
+				hasData = true
+			}
+			if len(wave) == 0 {
+				laneBody = scan.Body{Kind: scan.BodyNone}
+			} else {
+				compact := wave
+				if spaced {
+					compact = stripASCIIWhitespace(wave)
+				}
+				laneBody = scan.Body{Kind: scan.BodyWave, Text: compact}
+			}
+		} else {
+			arrowPos, sp := findOutsideArrowOrSemi(body)
+			semiPos = sp
+			part0 := body
+			if semiPos >= 0 {
+				part0 = body[:semiPos]
+				restParts = body[semiPos+1:]
+				hasRest = true
+			}
+
+			part0Left := trimLeftSpace(part0)
+			part0TrimStart := len(part0) - len(part0Left)
+			part0Trimmed := trimRightSpace(part0Left)
+
+			waveRaw := part0Trimmed
+			if arrowPos >= 0 {
+				rel := arrowPos - part0TrimStart
+				if rel < 0 {
+					rel = 0
+				}
+				waveRaw = part0Trimmed[:rel]
+				dataStr = part0Trimmed[rel+2:]
+				hasData = true
+			}
+
+			waveLeft := trimLeftSpace(waveRaw)
+			wavePad := len(waveRaw) - len(waveLeft)
+			wave := trimRightSpace(waveLeft)
+			waveAt := at + afterColon + bodyPad + part0TrimStart + wavePad
+
+			var err *errs.Error
+			laneBody, err = parseLaneBody(wave, waveAt)
+			if err != nil {
+				return nil, err
+			}
 		}
 
-		waveLeft := strings.TrimLeftFunc(waveRaw, unicode.IsSpace)
-		wavePad := len(waveRaw) - len(waveLeft)
-		wave := strings.TrimRightFunc(waveLeft, unicode.IsSpace)
-		waveAt := at + afterColon + bodyPad + part0TrimStart + wavePad
-
-		laneBody, err := parseLaneBody(wave, waveAt)
-		if err != nil {
-			return err
-		}
 		if name == "" {
 			name = " "
 		}
 		lane := newLane(name, laneBody, indent)
 		if hasData {
-			toks, err := scan.Tokens(strings.TrimSpace(dataStr), at)
+			toks, err := scan.Tokens(trimRightSpace(trimLeftSpace(dataStr)), at)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if len(toks) > 0 {
 				lane.Data = make([]string, len(toks))
@@ -159,7 +346,7 @@ func parseNative(source string) (*Doc, *errs.Error) {
 
 		if hasRest {
 			if err := parseLaneOptions(&lane, restParts, line, at, at+afterColon+bodyPad+semiPos+1); err != nil {
-				return err
+				return nil, err
 			}
 		}
 
@@ -167,10 +354,6 @@ func parseNative(source string) (*Doc, *errs.Error) {
 		lane.Trailing = remark.Trailing
 		lane.HasTrailing = remark.HasTrailing
 		doc.Lanes = append(doc.Lanes, lane)
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 
 	doc.Notes.End = pending
@@ -516,10 +699,10 @@ func parseLaneOptions(lane *scan.Lane, rest, line string, at, restAt int) *errs.
 		case "under":
 			bit = 16
 		default:
-			return errs.Errorf(keyAt, "unknown lane option %q", key)
+			return errs.Errorf(keyAt, "unknown lane option %s", rustDebugStr(key))
 		}
 		if seen&bit != 0 {
-			return errs.Errorf(keyAt, "duplicate lane option %q", key)
+			return errs.Errorf(keyAt, "duplicate lane option %s", rustDebugStr(key))
 		}
 		seen |= bit
 
@@ -645,7 +828,7 @@ func tickPrecision(s string) int {
 	if err != nil {
 		exp = 0
 	}
-	dp := fracLen - exp
+	dp := satSub64(fracLen, exp)
 	if dp < 0 {
 		return 0
 	}
@@ -655,12 +838,22 @@ func tickPrecision(s string) int {
 	return int(dp)
 }
 
+func satSub64(a, b int64) int64 {
+	if b < 0 && a > math.MaxInt64+b {
+		return math.MaxInt64
+	}
+	if b > 0 && a < math.MinInt64+b {
+		return math.MinInt64
+	}
+	return a - b
+}
+
 func validateWaveBytes(full string, waveAt int, quoted bool) (bool, *errs.Error) {
 	spaced := false
 	i := 0
 	n := len(full)
 	for i+8 <= n {
-		word := scan.ReadU64LE(full, i)
+		word := readU64LE(full[i:])
 		if word == dots8 || scan.Is8Digits(word) {
 			i += 8
 			continue
@@ -698,7 +891,60 @@ func waveSymErr(full string, i, waveAt int, quoted bool) *errs.Error {
 	if quoted {
 		offset = waveAt
 	}
-	return errs.New(offset, fmt.Sprintf("unknown wave symbol %q; expected %s", c, waveSymbols))
+	return errs.New(offset, fmt.Sprintf("unknown wave symbol %s; expected %s", rustDebugRune(c), waveSymbols))
+}
+
+func rustDebugRune(r rune) string {
+	var b strings.Builder
+	b.WriteByte('\'')
+	writeRustDebugRune(&b, r, true)
+	b.WriteByte('\'')
+	return b.String()
+}
+
+func rustDebugStr(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		writeRustDebugRune(&b, r, false)
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func writeRustDebugRune(b *strings.Builder, r rune, singleQuote bool) {
+	switch r {
+	case '\t':
+		b.WriteString(`\t`)
+	case '\r':
+		b.WriteString(`\r`)
+	case '\n':
+		b.WriteString(`\n`)
+	case '\\':
+		b.WriteString(`\\`)
+	case '\'':
+		if singleQuote {
+			b.WriteString(`\'`)
+		} else {
+			b.WriteByte('\'')
+		}
+	case '"':
+		if !singleQuote {
+			b.WriteString(`\"`)
+		} else {
+			b.WriteByte('"')
+		}
+	case '\x00':
+		b.WriteString(`\0`)
+	default:
+		if r >= 0x20 && r <= 0x7e {
+			b.WriteByte(byte(r))
+		} else if unicode.IsPrint(r) {
+			b.WriteRune(r)
+		} else {
+			fmt.Fprintf(b, `\u{%x}`, r)
+		}
+	}
 }
 
 func findOutsideColon(s string) int {
@@ -737,7 +983,7 @@ func findOutsideSemi(s string) int {
 	i := 0
 	for i < n {
 		if quote == 0 && i+8 <= n {
-			word := scan.ReadU64LE(s, i)
+			word := readU64LE(s[i:])
 			if word == dots8 || scan.Is8Digits(word) {
 				i += 8
 				continue
@@ -771,7 +1017,7 @@ func findOutsideArrowOrSemi(s string) (arrow, semi int) {
 	i := 0
 	for i < n {
 		if quote == 0 && i+8 <= n {
-			word := scan.ReadU64LE(s, i)
+			word := readU64LE(s[i:])
 			if word == dots8 || scan.Is8Digits(word) {
 				i += 8
 				continue

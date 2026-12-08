@@ -131,3 +131,28 @@ func BenchmarkWaveRetained(b *testing.B) {
 		})
 	}
 }
+
+var formatSink string
+
+func BenchmarkWaveFormat(b *testing.B) {
+	for _, wl := range waveBenchWorkloads() {
+		b.Run(wl.name, func(b *testing.B) {
+			doc, err := Parse(wl.source)
+			if err != nil {
+				b.Fatal(err)
+			}
+			formatted := Format(doc)
+
+			b.ReportAllocs()
+			b.SetBytes(int64(len(formatted)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				d, err := Parse(wl.source)
+				if err != nil {
+					b.Fatal(err)
+				}
+				formatSink = Format(d)
+			}
+		})
+	}
+}

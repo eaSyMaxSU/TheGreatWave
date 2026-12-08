@@ -50,27 +50,31 @@ const (
 )
 
 type pat struct {
-	kind patKind
-	at   int64
+	at    int64
+	extra int64
+	times int64
 	// Fill: code=s0, count=extra
 	// Lead: lead=s0, hold=s1, holds=extra
 	// Clock: s0, s1, s2, s3, extra, times
-	s0    code
-	s1    code
-	s2    code
-	s3    code
-	extra int64
-	times int64
+	s0   code
+	s1   code
+	s2   code
+	s3   code
+	kind patKind
 }
 
 type waveOut struct {
 	pats         []pat
+	inlinePat    [1]pat
 	length       int64
 	skip         int64
 	gaps         []float64
 	markers      []float64
 	markerWidths []float64
 	unseen       int
+	hasWave      bool
+	hasHatch     bool
+	hasClock     bool
 }
 
 func visibleBricks(w *waveOut) int64 {
@@ -97,17 +101,21 @@ func timingScale(period float64, hscale int32) (float64, *errs.Error) {
 }
 
 func compileWindow(wave string, period float64, hscale int32, phaseBricks, widthBricks float64) (*waveOut, *errs.Error) {
-	return compileWindowWithMarkers(wave, period, hscale, phaseBricks, widthBricks, true)
+	w := new(waveOut)
+	if _, _, err := compileWindowInto(w, wave, period, hscale, phaseBricks, widthBricks, true, nil); err != nil {
+		return nil, err
+	}
+	return w, nil
 }
 
-func compileWindowWithMarkers(wave string, period float64, hscale int32, phaseBricks, widthBricks float64, trackMarkers bool) (*waveOut, *errs.Error) {
+func compileWindowInto(dst *waveOut, wave string, period float64, hscale int32, phaseBricks, widthBricks float64, trackMarkers bool, slots []scan.Slot) ([]nodeOrigin, int, *errs.Error) {
 	scale, err := timingScale(period, hscale)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if math.IsNaN(phaseBricks) || math.IsInf(phaseBricks, 0) || math.Abs(phaseBricks) > tooBig ||
 		math.IsNaN(widthBricks) || math.IsInf(widthBricks, 0) || widthBricks < 0.0 || widthBricks > tooBig*4.0 {
-		return nil, tooLong()
+		return nil, 0, tooLong()
 	}
 
 	skip := int64(math.Floor(math.Max(phaseBricks, 0.0)))
@@ -121,8 +129,10 @@ func compileWindowWithMarkers(wave string, period float64, hscale int32, phaseBr
 	right := left + widthBricks*float64(scan.XS)
 
 	b := waveBuilder{
+		pats:         dst.inlinePat[:0],
 		skip:         skip,
 		visEnd:       visEnd,
+		waveLen:      len(wave),
 		trackMarkers: trackMarkers,
 		markers: markerTracker{
 			skip:  skip,
@@ -130,40 +140,132 @@ func compileWindowWithMarkers(wave string, period float64, hscale int32, phaseBr
 			right: right,
 		},
 	}
+
+	var origins []nodeOrigin
+	slotCursor := len(slots)
+	if len(slots) > 0 {
+		namedCount := 0
+		for i := range slots {
+			if !slots[i].Skip {
+				namedCount++
+			}
+		}
+		if namedCount > 0 {
+			origins = make([]nodeOrigin, 0, namedCount)
+			slotCursor = 0
+			for slotCursor < len(slots) && slots[slotCursor].Skip {
+				slotCursor++
+			}
+		}
+	}
+
 	var gaps []float64
 	var prev byte
 	hasPrev := false
+	symIdx := 0
+	canFastSkip := scale == 1.0 && !trackMarkers && len(slots) == 0
 
 	segs := newSegments(wave)
 	for {
+		if canFastSkip && !segs.sub {
+			if b.length+18 <= b.skip {
+				rem := segs.remaining
+				for len(rem) >= 8 && b.length+18 <= b.skip {
+					w := readU64LE(rem)
+					if !scan.Is8Digits(w) {
+						break
+					}
+					if len(rem) > 8 && (rem[8] == '.' || rem[8] == '|') {
+						prev = rem[6]
+						hasPrev = true
+						segs.prev = prev
+						b.length += 14
+						rem = rem[7:]
+						break
+					}
+					prev = rem[7]
+					hasPrev = true
+					segs.prev = prev
+					b.length += 16
+					rem = rem[8:]
+				}
+				segs.remaining = rem
+			} else if b.length >= b.visEnd {
+				rem := segs.remaining
+				for len(rem) >= 8 && b.length+16 <= int64(tooBig) {
+					w := readU64LE(rem)
+					if w == dots8 {
+						b.length += 16
+						rem = rem[8:]
+					} else if scan.Is8Digits(w) {
+						prev = rem[7]
+						hasPrev = true
+						segs.prev = prev
+						b.length += 16
+						rem = rem[8:]
+					} else {
+						break
+					}
+				}
+				segs.remaining = rem
+			}
+		}
+
 		seg, ok := segs.next()
 		if !ok {
 			break
 		}
 		extra := seg.extra(scale)
 		start := b.length
-		repeats := float64(len(seg.symbols))
+		segLen := len(seg.symbols)
+		repeats := float64(segLen)
 		if hasPrev && !seg.continued {
 			if err := pushTrans(&b, prev, seg.code, extra, repeats); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		} else {
 			if err := pushFirst(&b, seg.code, extra, repeats); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
+		if slotCursor < len(slots) {
+			segEnd := symIdx + segLen
+			for slotCursor < len(slots) && slotCursor < segEnd {
+				if slots[slotCursor].Skip {
+					slotCursor++
+					continue
+				}
+				pb, err := seg.prefixBricks(slotCursor-symIdx, scale)
+				if err != nil {
+					return nil, 0, err
+				}
+				pos, ok := checkedAdd64(start, pb)
+				if !ok {
+					return nil, 0, tooLong()
+				}
+				origins = append(origins, nodeOrigin{
+					slotIdx: slotCursor,
+					origin:  float64(pos) * float64(scan.XS),
+				})
+				slotCursor++
+				for slotCursor < len(slots) && slots[slotCursor].Skip {
+					slotCursor++
+				}
+			}
+		}
+		symIdx += segLen
 		if seg.hasGap {
-			for i := 0; i < len(seg.symbols); i++ {
+			for i := 0; i < segLen; i++ {
 				if seg.symbols[i] == '|' {
 					lo, err := seg.prefixBricks(i, scale)
 					if err != nil {
-						return nil, err
+						return nil, 0, err
 					}
 					hi, err := seg.prefixBricks(i+1, scale)
 					if err != nil {
-						return nil, err
+						return nil, 0, err
 					}
-					center := float64(start) + float64(lo+hi)/2.0
+					center := float64(start) + (float64(lo)+float64(hi))/2.0
 					x := (center - phaseBricks) * float64(scan.XS)
 					if x >= 0.0 && x <= widthBricks*float64(scan.XS) {
 						gaps = append(gaps, x)
@@ -176,15 +278,17 @@ func compileWindowWithMarkers(wave string, period float64, hscale int32, phaseBr
 	}
 
 	unseen, marks, widths := b.markers.finish()
-	return &waveOut{
-		pats:         b.pats,
-		length:       b.length,
-		skip:         skip,
-		gaps:         gaps,
-		markers:      marks,
-		markerWidths: widths,
-		unseen:       unseen,
-	}, nil
+	dst.pats = b.pats
+	dst.length = b.length
+	dst.skip = skip
+	dst.gaps = gaps
+	dst.markers = marks
+	dst.markerWidths = widths
+	dst.unseen = unseen
+	dst.hasWave = true
+	dst.hasHatch = b.hasHatch
+	dst.hasClock = b.hasClock
+	return origins, symIdx, nil
 }
 
 // nodePositions computes actual symbol origins (without phase/crop) for every
@@ -211,7 +315,7 @@ func nodePositions(wave string, period float64, hscale int32) ([]float64, *errs.
 			if !ok {
 				return nil, tooLong()
 			}
-			positions = append(positions, float64(pos*scan.XS))
+			positions = append(positions, float64(pos)*float64(scan.XS))
 		}
 		pbEnd, err := seg.prefixBricks(len(seg.symbols), scale)
 		if err != nil {
@@ -280,7 +384,7 @@ func selectedNodePositions(wave string, period float64, hscale int32, slots []sc
 			}
 			origins = append(origins, nodeOrigin{
 				slotIdx: slotCursor,
-				origin:  float64(pos * scan.XS),
+				origin:  float64(pos) * float64(scan.XS),
 			})
 			slotCursor++
 			for slotCursor < len(slots) && slots[slotCursor].Skip {
@@ -392,9 +496,18 @@ func (s *segments) next() (waveSegment, bool) {
 	rlen := len(rem)
 	n := 1
 	if n < rlen && (rem[n] == '.' || rem[n] == '|') {
+		for n+32 <= rlen {
+			if readU64LE(rem[n:]) == dots8 &&
+				readU64LE(rem[n+8:]) == dots8 &&
+				readU64LE(rem[n+16:]) == dots8 &&
+				readU64LE(rem[n+24:]) == dots8 {
+				n += 32
+			} else {
+				break
+			}
+		}
 		for n+8 <= rlen {
-			word := scan.ReadU64LE(rem, n)
-			if word == dots8 {
+			if readU64LE(rem[n:]) == dots8 {
 				n += 8
 			} else {
 				break
@@ -495,7 +608,10 @@ type waveBuilder struct {
 	length       int64
 	skip         int64
 	visEnd       int64
+	waveLen      int
 	trackMarkers bool
+	hasHatch     bool
+	hasClock     bool
 	markers      markerTracker
 }
 
@@ -513,6 +629,9 @@ func (b *waveBuilder) addFill(c code, count int64) bool {
 	}
 	b.length = end
 	if end > b.skip && at < b.visEnd {
+		if codeNeedsHatch(c) {
+			b.hasHatch = true
+		}
 		if len(b.pats) > 0 {
 			last := &b.pats[len(b.pats)-1]
 			if last.kind == patFill && last.s0 == c {
@@ -552,6 +671,27 @@ func (b *waveBuilder) addLead(lead, hold code, holds int64) bool {
 	}
 	b.length = end
 	if end > b.skip && at < b.visEnd {
+		if !b.hasHatch && (codeNeedsHatch(lead) || (holds > 0 && codeNeedsHatch(hold))) {
+			b.hasHatch = true
+		}
+		if len(b.pats) == cap(b.pats) && cap(b.pats) <= 1 && b.waveLen > 4 {
+			visSpan := b.visEnd - b.skip
+			hint := b.waveLen + 1
+			if visSpan > 0 && visSpan < int64(hint)*2 {
+				h := int(visSpan/2) + 4
+				if h < hint {
+					hint = h
+				}
+			}
+			if hint > 4096 {
+				hint = 4096
+			}
+			if hint > cap(b.pats) {
+				grown := make([]pat, len(b.pats), hint)
+				copy(grown, b.pats)
+				b.pats = grown
+			}
+		}
 		b.pats = append(b.pats, pat{
 			kind:  patLead,
 			at:    at,
@@ -585,6 +725,10 @@ func (b *waveBuilder) addClock(s0, s1, s2, s3 code, extra, times int64) bool {
 	}
 	b.length = end
 	if end > b.skip && at < b.visEnd {
+		b.hasClock = true
+		if !b.hasHatch && codeNeedsHatch(s3) {
+			b.hasHatch = true
+		}
 		if len(b.pats) > 0 {
 			last := &b.pats[len(b.pats)-1]
 			if last.kind == patClock && last.s0 == s0 && last.s1 == s1 && last.s2 == s2 && last.s3 == s3 && last.extra == extra {
@@ -642,8 +786,11 @@ func checkedMul64(a, b int64) (int64, bool) {
 	if a == 0 || b == 0 {
 		return 0, true
 	}
+	if (a == -1 && b == math.MinInt64) || (b == -1 && a == math.MinInt64) {
+		return 0, false
+	}
 	res := a * b
-	if res/a != b || (a == -1 && b == math.MinInt64) || (b == -1 && a == math.MinInt64) {
+	if res/a != b {
 		return 0, false
 	}
 	return res, true

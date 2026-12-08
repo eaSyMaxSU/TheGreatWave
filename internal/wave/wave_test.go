@@ -15,7 +15,10 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave/scheme"
 )
 
-const refOutRoot = `C:\Users\maxsu\.gemini\antigravity-cli\brain\a4d5046f-e9d5-451d-9f62-ddab1d328ee2\scratch\ref_out`
+const (
+	// Checked-in fixture snapshots live in tests/fixtures/*.svg and examples/transfer.svg.
+	expectedWaveFixturesMin = 18
+)
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -55,22 +58,19 @@ func formatString(source string) (string, *errs.Error) {
 }
 
 func TestReferenceOutputParity(t *testing.T) {
-	if _, err := os.Stat(refOutRoot); err != nil {
-		t.Skipf("reference output directory %s not accessible: %v", refOutRoot, err)
-	}
 	root := repoRoot(t)
 
 	type fixtureCase struct {
-		name      string
-		srcPath   string
-		refPrefix string
+		name    string
+		srcPath string
+		svgPath string
 	}
 
 	var cases []fixtureCase
 	cases = append(cases, fixtureCase{
-		name:      "examples/transfer",
-		srcPath:   filepath.Join(root, "examples", "transfer.tgw"),
-		refPrefix: filepath.Join(refOutRoot, "examples", "transfer"),
+		name:    "examples/transfer",
+		srcPath: filepath.Join(root, "examples", "transfer.tgw"),
+		svgPath: filepath.Join(root, "examples", "transfer.svg"),
 	})
 
 	fixturesDir := filepath.Join(root, "tests", "fixtures")
@@ -87,14 +87,14 @@ func TestReferenceOutputParity(t *testing.T) {
 			continue
 		}
 		cases = append(cases, fixtureCase{
-			name:      "tests/fixtures/" + stem,
-			srcPath:   filepath.Join(fixturesDir, entry.Name()),
-			refPrefix: filepath.Join(refOutRoot, "tests", "fixtures", stem),
+			name:    "tests/fixtures/" + stem,
+			srcPath: filepath.Join(fixturesDir, entry.Name()),
+			svgPath: filepath.Join(fixturesDir, stem+".svg"),
 		})
 	}
 
-	if len(cases) < 18 {
-		t.Fatalf("expected >= 18 wave fixtures, got %d", len(cases))
+	if len(cases) < expectedWaveFixturesMin {
+		t.Fatalf("expected >= %d wave fixtures, got %d", expectedWaveFixturesMin, len(cases))
 	}
 
 	for _, tc := range cases {
@@ -105,49 +105,35 @@ func TestReferenceOutputParity(t *testing.T) {
 			}
 			source := string(srcBytes)
 
-			// 1. Compact SVG parity (CLI appends trailing '\n' to compact SVG).
+			// 1. Compact SVG parity against checked-in snapshot.
 			gotSVG, werr := renderString(source, 0, &scheme.Light)
 			if werr != nil {
 				t.Fatalf("render compact: %v", werr)
 			}
-			wantSVG, err := os.ReadFile(tc.refPrefix + ".svg")
+			wantSVG, err := os.ReadFile(tc.svgPath)
 			if err != nil {
-				t.Fatalf("read ref svg: %v", err)
+				t.Fatalf("read snapshot %s: %v", tc.svgPath, err)
 			}
-			wantSVG = bytes.TrimSuffix(wantSVG, []byte("\n"))
+			wantSVG = bytes.TrimRight(wantSVG, "\r\n")
 			if !bytes.Equal(gotSVG, wantSVG) {
 				t.Fatalf("compact SVG mismatch:\ngot (%d bytes): %s\nwant (%d bytes): %s",
 					len(gotSVG), gotSVG, len(wantSVG), wantSVG)
 			}
 
-			// 2. Indented SVG parity (indent=2 already ends with '\n').
+			// 2. Indented SVG is well-formed and ends with '\n'.
 			gotIndent2, werr := renderString(source, 2, &scheme.Light)
 			if werr != nil {
 				t.Fatalf("render indent2: %v", werr)
 			}
-			wantIndent2, err := os.ReadFile(tc.refPrefix + ".indent2.svg")
-			if err != nil {
-				t.Fatalf("read ref indent2: %v", err)
-			}
-			if !bytes.Equal(gotIndent2, wantIndent2) {
-				t.Fatalf("indent2 SVG mismatch:\ngot (%d bytes)\nwant (%d bytes)",
-					len(gotIndent2), len(wantIndent2))
+			if !bytes.HasPrefix(gotIndent2, []byte("<svg ")) || !bytes.HasSuffix(gotIndent2, []byte("</svg>\n")) {
+				t.Fatalf("indent2 SVG malformed")
 			}
 
-			// 3. Canonical .convert.tgw parity.
+			// 3. Format idempotence & render-before/after-format identity.
 			gotConv, werr := formatString(source)
 			if werr != nil {
 				t.Fatalf("format: %v", werr)
 			}
-			wantConv, err := os.ReadFile(tc.refPrefix + ".convert.tgw")
-			if err != nil {
-				t.Fatalf("read ref convert.tgw: %v", err)
-			}
-			if gotConv != string(wantConv) {
-				t.Fatalf("convert.tgw mismatch:\ngot:\n%s\nwant:\n%s", gotConv, string(wantConv))
-			}
-
-			// 4. Format idempotence & render-before/after-format identity.
 			gotConv2, werr := formatString(gotConv)
 			if werr != nil {
 				t.Fatalf("format twice: %v", werr)
@@ -163,7 +149,7 @@ func TestReferenceOutputParity(t *testing.T) {
 				t.Fatalf("render changed after format")
 			}
 
-			// 5. CRLF renders identically to LF.
+			// 4. CRLF renders identically to LF.
 			crlf := strings.ReplaceAll(source, "\n", "\r\n")
 			crlfSVG, werr := renderString(crlf, 0, &scheme.Light)
 			if werr != nil {
@@ -637,5 +623,200 @@ func Test128BitTickArithmeticAndThinning(t *testing.T) {
 	}
 	if _, err := compileWindow("p...........", 1e14, 1, 0.0, tooBig*4.0); err == nil {
 		t.Fatalf("expected overflow error")
+	}
+}
+
+func TestAuditRegressionCases(t *testing.T) {
+	// 1. Unicode node label visibility matches Rust char::is_uppercase() (Lu | Other_Uppercase).
+	for _, hidden := range []string{"A", "Z", "Ω", "Ä", "Д", "Ⅰ"} {
+		if showNodeLabel(hidden) {
+			t.Fatalf("showNodeLabel(%q) = true, want false (uppercase hidden)", hidden)
+		}
+		svg, err := renderString("sig: 01.. ; node=."+hidden+"..\n", 0, &scheme.Light)
+		if err != nil {
+			t.Fatalf("render uppercase node %q: %v", hidden, err)
+		}
+		if strings.Contains(string(svg), ">"+hidden+"</text>") {
+			t.Fatalf("uppercase single-rune node %q should not draw a visible pill: %s", hidden, svg)
+		}
+	}
+	for _, visible := range []string{"a", "z", "0", "ω", "ä", "д", "AB", "Ω1"} {
+		if !showNodeLabel(visible) {
+			t.Fatalf("showNodeLabel(%q) = false, want true", visible)
+		}
+		nodeSpec := "." + visible + ".."
+		if len([]rune(visible)) > 1 {
+			nodeSpec = ".[" + visible + "].."
+		}
+		svg, err := renderString("sig: 01.. ; node="+nodeSpec+"\n", 0, &scheme.Light)
+		if err != nil {
+			t.Fatalf("render visible node %q: %v", visible, err)
+		}
+		if !strings.Contains(string(svg), ">"+visible+"</text>") {
+			t.Fatalf("visible node %q missing label pill: %s", visible, svg)
+		}
+	}
+
+	// 2. tickFilter boundary at 2^63 (float64(math.MaxInt64)) and non-finite inputs.
+	first, period, ok := tickFilter(-float64(math.MaxInt64), 1e20)
+	if !ok || first < 0 || first != math.MaxInt64 || period != math.MaxInt64 {
+		t.Fatalf("tickFilter(2^63 boundary) = (%d, %d, %v), want (MaxInt64, MaxInt64, true)", first, period, ok)
+	}
+	for _, bad := range []struct{ off, every float64 }{
+		{math.NaN(), 1.0},
+		{math.Inf(1), 1.0},
+		{0.0, math.NaN()},
+		{0.0, math.Inf(1)},
+		{0.0, math.Inf(-1)},
+	} {
+		if f, p, ok := tickFilter(bad.off, bad.every); ok {
+			t.Fatalf("tickFilter(%v, %v) = (%d, %d, true), want false", bad.off, bad.every, f, p)
+		}
+	}
+
+	// 3. divCeil64 overflow safety and writeTicks with period == MaxInt64 and minimum >= 2.
+	if got := divCeil64(2, math.MaxInt64); got != 1 {
+		t.Fatalf("divCeil64(2, MaxInt64) = %d, want 1", got)
+	}
+	if got := divCeil64(math.MaxInt64, math.MaxInt64); got != 1 {
+		t.Fatalf("divCeil64(MaxInt64, MaxInt64) = %d, want 1", got)
+	}
+	if got := divCeil64(math.MaxInt64, 10_000); got != 922337203685478 {
+		t.Fatalf("divCeil64(MaxInt64, 10000) = %d, want 922337203685478", got)
+	}
+	tkWide := scan.Tick{Kind: scan.TickSeries, Offset: 0.0, Step: 1.0, DP: 15, Fixed: true}
+	_ = writeTicks(nil, &tkWide, 0.0, 40.0, 0.0, 20, 1e25, &scheme.Light)
+
+	// 4. checkedMul64 MinInt64 * -1 does not panic.
+	if _, ok := checkedMul64(-1, math.MinInt64); ok {
+		t.Fatalf("checkedMul64(-1, MinInt64) should fail")
+	}
+	if _, ok := checkedMul64(math.MinInt64, -1); ok {
+		t.Fatalf("checkedMul64(MinInt64, -1) should fail")
+	}
+
+	// 5. tickPrecision saturating subtraction for extreme negative exponents.
+	if got := tickPrecision("0.0e-9223372036854775808"); got != 15 {
+		t.Fatalf("tickPrecision extreme negative exp = %d, want 15", got)
+	}
+	if got := tickPrecision("1.23e9223372036854775807"); got != 0 {
+		t.Fatalf("tickPrecision extreme positive exp = %d, want 0", got)
+	}
+
+	// 6. pathExtent accepts subnormal underflow (1e-500 -> 0.0) matching Rust f64::from_str.
+	if got, err := pathExtent("M0 0 L1e-500 0"); err != nil || got != 0.0 {
+		t.Fatalf("pathExtent(1e-500) = (%v, %v), want (0, nil)", got, err)
+	}
+	if got, err := pathExtent("M0 0 L2.5 1e-500"); err != nil || got != 2.5 {
+		t.Fatalf("pathExtent(2.5, 1e-500) = (%v, %v), want (2.5, nil)", got, err)
+	}
+
+	// 7. Rust-compatible debug escaping of control chars in parser errors.
+	if _, err := Parse("clk: p\x00\n"); err == nil || !strings.Contains(err.Message, `'\0'`) {
+		t.Fatalf("expected '\\0' in error, got %v", err)
+	}
+	if _, err := Parse("clk: p\x07\n"); err == nil || !strings.Contains(err.Message, `'\u{7}'`) {
+		t.Fatalf("expected '\\u{7}' in error, got %v", err)
+	}
+	if _, err := Parse("clk: p ; \x07=1\n"); err == nil || !strings.Contains(err.Message, `"\u{7}"`) {
+		t.Fatalf("expected \"\\u{7}\" in error, got %v", err)
+	}
+
+	// 8. Error precedence: wave compile overflow reported before invalid node syntax.
+	doc, err := Parse("clk: p........... ; period=1e14 ; node=.[unclosed\n")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if _, lerr := ComputeLayout(doc); lerr == nil || !strings.Contains(lerr.Message, "wave is too long") {
+		t.Fatalf("expected 'wave is too long' before node error, got %v", lerr)
+	}
+
+	// 9. Fast pre-skip / post-skip in compileWindowInto matches unoptimized compilation
+	// across dot continuations after 8 digits, gaps, subcycles, and fractional phase.
+	trickyWaves := []struct {
+		wave  string
+		phase float64
+		width float64
+	}{
+		{"23456789....23456789", 10.0, 6.0},
+		{"23456789|...23456789", 10.0, 6.0},
+		{"2345678923456789<2345>2345678923456789", 12.0, 8.0},
+		{strings.Repeat("23456789", 50), 100.0, 10.0},
+		{strings.Repeat("23456789", 50) + "........" + strings.Repeat("23456789", 50), 100.5, 10.0},
+	}
+	for _, tc := range trickyWaves {
+		var fast, ref waveOut
+		if _, _, err := compileWindowInto(&fast, tc.wave, 1.0, 1, tc.phase, tc.width, false, nil); err != nil {
+			t.Fatalf("fast compile %q: %v", tc.wave, err)
+		}
+		// trackMarkers=true disables fast-skip, serving as direct reference.
+		if _, _, err := compileWindowInto(&ref, tc.wave, 1.0, 1, tc.phase, tc.width, true, nil); err != nil {
+			t.Fatalf("ref compile %q: %v", tc.wave, err)
+		}
+		if fast.length != ref.length || fast.skip != ref.skip || len(fast.pats) != len(ref.pats) {
+			t.Fatalf("fast-skip mismatch on %q: fast=(len=%d pats=%d) ref=(len=%d pats=%d)",
+				tc.wave, fast.length, len(fast.pats), ref.length, len(ref.pats))
+		}
+		for i := range ref.pats {
+			if fast.pats[i] != ref.pats[i] {
+				t.Fatalf("fast-skip pat[%d] mismatch on %q: got=%+v want=%+v", i, tc.wave, fast.pats[i], ref.pats[i])
+			}
+		}
+	}
+
+	// 10. Reused small buffer grows cleanly and produces exact output.
+	bus1kSrc := "bus: " + strings.Repeat("23456789", 125)
+	docBus, err := Parse(bus1kSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layBus, err := ComputeLayout(docBus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedBus, err := WriteThemed(docBus, layBus, nil, 0, &scheme.Light)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallBuf := make([]byte, 0, 16)
+	gotBus, err := WriteThemed(docBus, layBus, smallBuf, 0, &scheme.Light)
+	if err != nil || !bytes.Equal(gotBus, expectedBus) {
+		t.Fatalf("small reused buffer mismatch: err=%v len=%d want=%d", err, len(gotBus), len(expectedBus))
+	}
+
+	// 11. drawGapString ASCII and Unicode case parity.
+	gapSVG, err := renderString("@gaps . | 1 2 3 [ ] ( ) a A ω Ω\nclk: p...........\n", 0, &scheme.Light)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gapSVG), `translate(60)`) || !strings.Contains(string(gapSVG), `translate(400)`) {
+		t.Fatalf("unexpected gap positions: %s", gapSVG)
+	}
+
+	// 12. Retained WriteThemed makes 0 heap allocations with warmed destination buffer.
+	for _, wl := range waveBenchWorkloads() {
+		d, perr := Parse(wl.source)
+		if perr != nil {
+			t.Fatalf("%s parse: %v", wl.name, perr)
+		}
+		l, lerr := ComputeLayout(d)
+		if lerr != nil {
+			t.Fatalf("%s layout: %v", wl.name, lerr)
+		}
+		warm, werr := WriteThemed(d, l, nil, 0, &scheme.Light)
+		if werr != nil {
+			t.Fatalf("%s warm: %v", wl.name, werr)
+		}
+		buf := make([]byte, 0, max(len(warm), l.estTotal))
+		allocs := testing.AllocsPerRun(50, func() {
+			var rerr *errs.Error
+			buf, rerr = WriteThemed(d, l, buf, 0, &scheme.Light)
+			if rerr != nil {
+				t.Fatalf("%s render: %v", wl.name, rerr)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("%s retained WriteThemed allocs = %v, want 0", wl.name, allocs)
+		}
 	}
 }

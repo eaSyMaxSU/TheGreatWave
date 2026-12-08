@@ -17,8 +17,43 @@ type colAlign struct {
 	width int
 }
 
+// formatSafeByte marks ASCII bytes that never require quoting inside an unquoted
+// value (excluding whitespace, control chars, =, #, ', ", \, ;, :).
+var formatSafeByte = func() [256]bool {
+	var t [256]bool
+	for b := byte(0x21); b < 0x7f; b++ {
+		t[b] = true
+	}
+	t['#'] = false
+	t['\''] = false
+	t['"'] = false
+	t['\\'] = false
+	t[';'] = false
+	t[':'] = false
+	t['='] = false
+	return t
+}()
+
 func formatDoc(doc *Doc) string {
+	est := 64 + len(doc.Groups)*32 + len(doc.Edges)*32
+	for i := range doc.Lanes {
+		l := &doc.Lanes[i]
+		est += len(l.Name) + len(l.Body.Text) + 16
+		for _, d := range l.Data {
+			est += len(d) + 3
+		}
+		if l.HasNode {
+			est += len(l.Node) + 10
+		}
+		if l.HasOver {
+			est += len(l.Over) + 10
+		}
+		if l.HasUnder {
+			est += len(l.Under) + 11
+		}
+	}
 	var out strings.Builder
+	out.Grow(est)
 
 	var wvfNote scan.Remark
 	if doc.Notes.HasWvf {
@@ -29,10 +64,22 @@ func formatDoc(doc *Doc) string {
 	writeCapFormat(&out, &doc.Foot, true, doc.XMin, &doc.Notes)
 
 	if doc.HScale != 1 || !doc.Notes.Scale.IsEmpty() {
-		writeDirectiveLine(&out, doc.Notes.Scale, fmt.Sprintf("@scale %d", doc.HScale))
+		writeFormatComments(&out, 0, doc.Notes.Scale.Leading)
+		out.WriteString("@scale ")
+		var nb [24]byte
+		out.Write(fmtI64(&nb, int64(doc.HScale)))
+		writeFormatTrailing(&out, doc.Notes.Scale.Trailing, doc.Notes.Scale.HasTrailing)
+		out.WriteByte('\n')
 	}
 	if doc.XMin != 0 || doc.XMaxCfg != 1_000_000_000_000 || !doc.Notes.Bounds.IsEmpty() {
-		writeDirectiveLine(&out, doc.Notes.Bounds, fmt.Sprintf("@bounds %d %d", doc.XMin/2, doc.XMaxCfg/2))
+		writeFormatComments(&out, 0, doc.Notes.Bounds.Leading)
+		out.WriteString("@bounds ")
+		var nb [24]byte
+		out.Write(fmtI64(&nb, doc.XMin/2))
+		out.WriteByte(' ')
+		out.Write(fmtI64(&nb, doc.XMaxCfg/2))
+		writeFormatTrailing(&out, doc.Notes.Bounds.Trailing, doc.Notes.Bounds.HasTrailing)
+		out.WriteByte('\n')
 	}
 	if !doc.Marks || !doc.Notes.Grid.IsEmpty() {
 		gridLine := "@grid on"
@@ -42,13 +89,18 @@ func formatDoc(doc *Doc) string {
 		writeDirectiveLine(&out, doc.Notes.Grid, gridLine)
 	}
 	if doc.ArcFont != 11.0 || !doc.Notes.ArcFont.IsEmpty() {
-		writeDirectiveLine(&out, doc.Notes.ArcFont, "@arc-font "+formatFloat(doc.ArcFont))
+		writeFormatComments(&out, 0, doc.Notes.ArcFont.Leading)
+		out.WriteString("@arc-font ")
+		writeFormatFloat(&out, doc.ArcFont)
+		writeFormatTrailing(&out, doc.Notes.ArcFont.Trailing, doc.Notes.ArcFont.HasTrailing)
+		out.WriteByte('\n')
 	}
 	if doc.HasGaps {
-		var line strings.Builder
-		line.WriteString("@gaps ")
-		writeFormatValue(&line, doc.Gaps, false)
-		writeDirectiveLine(&out, doc.Notes.Gaps, line.String())
+		writeFormatComments(&out, 0, doc.Notes.Gaps.Leading)
+		out.WriteString("@gaps ")
+		writeFormatValue(&out, doc.Gaps, false)
+		writeFormatTrailing(&out, doc.Notes.Gaps.Trailing, doc.Notes.Gaps.HasTrailing)
+		out.WriteByte('\n')
 	} else if !doc.Notes.Gaps.IsEmpty() {
 		writeDirectiveLine(&out, doc.Notes.Gaps, "@gaps")
 	}
@@ -56,35 +108,39 @@ func formatDoc(doc *Doc) string {
 		out.WriteByte('\n')
 	}
 
-	groups := make([]*scan.Group, len(doc.Groups))
-	for i := range doc.Groups {
-		groups[i] = &doc.Groups[i]
+	var groups []*scan.Group
+	if len(doc.Groups) > 0 {
+		groups = make([]*scan.Group, len(doc.Groups))
+		for i := range doc.Groups {
+			groups[i] = &doc.Groups[i]
+		}
+		slices.SortStableFunc(groups, func(a, b *scan.Group) int {
+			if a.Y != b.Y {
+				if a.Y < b.Y {
+					return -1
+				}
+				return 1
+			}
+			if a.X != b.X {
+				if a.X < b.X {
+					return -1
+				}
+				return 1
+			}
+			if a.Height != b.Height {
+				if b.Height < a.Height {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		})
 	}
-	slices.SortStableFunc(groups, func(a, b *scan.Group) int {
-		if a.Y != b.Y {
-			if a.Y < b.Y {
-				return -1
-			}
-			return 1
-		}
-		if a.X != b.X {
-			if a.X < b.X {
-				return -1
-			}
-			return 1
-		}
-		if a.Height != b.Height {
-			if b.Height < a.Height {
-				return -1
-			}
-			return 1
-		}
-		return 0
-	})
 
 	next := 0
 	var open []*scan.Group
-	var columns []colAlign
+	var colBuf [16]colAlign
+	columns := colBuf[:0]
 
 	for row := 0; row <= len(doc.Lanes); row++ {
 		for len(open) > 0 && open[len(open)-1].Y+open[len(open)-1].Height <= int64(row) {
@@ -150,8 +206,17 @@ func formatDoc(doc *Doc) string {
 	if maxW > 40 {
 		maxW = 40
 	}
+	totalPad := 0
+	for _, c := range columns {
+		if maxW > c.width {
+			totalPad += maxW - c.width
+		}
+	}
+	if totalPad == 0 {
+		return raw
+	}
 	var aligned strings.Builder
-	aligned.Grow(len(raw) + len(columns)*4)
+	aligned.Grow(len(raw) + totalPad)
 	prev := 0
 	for _, c := range columns {
 		aligned.WriteString(raw[prev:c.at])
@@ -166,6 +231,11 @@ func formatDoc(doc *Doc) string {
 
 func formatFloat(v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func writeFormatFloat(out *strings.Builder, v float64) {
+	var buf [64]byte
+	out.Write(strconv.AppendFloat(buf[:0], v, 'f', -1, 64))
 }
 
 func writeFormatIndent(out *strings.Builder, depth int) {
@@ -199,21 +269,89 @@ func writeQuoted(out *strings.Builder, val string) {
 	out.WriteByte('"')
 }
 
-func writeFormatValue(out *strings.Builder, text string, token bool) {
-	needsQuotes := len(text) == 0 ||
-		strings.TrimSpace(text) != text ||
-		strings.HasPrefix(text, "@") ||
-		strings.Contains(text, "=>")
-	if !needsQuotes {
-		for _, r := range text {
-			if unicode.IsControl(r) || r == '#' || r == '\'' || r == '"' || r == '\\' || r == ';' || r == ':' ||
-				(token && unicode.IsSpace(r)) {
-				needsQuotes = true
-				break
-			}
+func valueNeedsQuotes(text string, token bool) bool {
+	n := len(text)
+	if n == 0 || text[0] == '@' {
+		return true
+	}
+	first := text[0]
+	if first < 0x80 {
+		if first == ' ' || first == '\t' || first == '\n' || first == '\r' || first == '\f' || first == '\v' {
+			return true
+		}
+	} else {
+		r, _ := utf8.DecodeRuneInString(text)
+		if unicode.IsSpace(r) {
+			return true
 		}
 	}
-	if needsQuotes {
+	last := text[n-1]
+	if last < 0x80 {
+		if last == ' ' || last == '\t' || last == '\n' || last == '\r' || last == '\f' || last == '\v' {
+			return true
+		}
+	} else {
+		r, _ := utf8.DecodeLastRuneInString(text)
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	i := 0
+	for i < n {
+		for i+32 <= n {
+			if readU64LE(text[i:]) == dots8 &&
+				readU64LE(text[i+8:]) == dots8 &&
+				readU64LE(text[i+16:]) == dots8 &&
+				readU64LE(text[i+24:]) == dots8 {
+				i += 32
+				continue
+			}
+			break
+		}
+		for i+8 <= n {
+			w := readU64LE(text[i:])
+			if w == dots8 || scan.Is8Digits(w) {
+				i += 8
+				continue
+			}
+			break
+		}
+		if i >= n {
+			break
+		}
+		b := text[i]
+		if formatSafeByte[b] {
+			i++
+			continue
+		}
+		if b == '=' {
+			if i+1 < n && text[i+1] == '>' {
+				return true
+			}
+			i++
+			continue
+		}
+		if b < 0x80 {
+			if b == ' ' {
+				if token {
+					return true
+				}
+				i++
+				continue
+			}
+			return true
+		}
+		r, w := utf8.DecodeRuneInString(text[i:])
+		if unicode.IsControl(r) || (token && unicode.IsSpace(r)) {
+			return true
+		}
+		i += w
+	}
+	return false
+}
+
+func writeFormatValue(out *strings.Builder, text string, token bool) {
+	if valueNeedsQuotes(text, token) {
 		writeQuoted(out, text)
 	} else {
 		out.WriteString(text)
@@ -315,19 +453,30 @@ func writeCapFormat(out *strings.Builder, c *scan.Cap, foot bool, xmin int64, no
 	}
 
 	if c.HasText {
-		var line strings.Builder
-		line.WriteByte('@')
-		line.WriteString(textName)
-		line.WriteByte(' ')
-		writeFormatValue(&line, c.Text, false)
-		writeDirectiveLine(out, textNote, line.String())
+		writeFormatComments(out, 0, textNote.Leading)
+		out.WriteByte('@')
+		out.WriteString(textName)
+		out.WriteByte(' ')
+		writeFormatValue(out, c.Text, false)
+		writeFormatTrailing(out, textNote.Trailing, textNote.HasTrailing)
+		out.WriteByte('\n')
 	} else if !textNote.IsEmpty() {
-		writeDirectiveLine(out, textNote, "@"+textName)
+		writeFormatComments(out, 0, textNote.Leading)
+		out.WriteByte('@')
+		out.WriteString(textName)
+		writeFormatTrailing(out, textNote.Trailing, textNote.HasTrailing)
+		out.WriteByte('\n')
 	}
 	writeTicksFormat(out, tickName, &c.Tick, xmin, tickNote)
 	writeTicksFormat(out, tockName, &c.Tock, xmin, tockNote)
 	if c.Every != 0.0 || !everyNote.IsEmpty() {
-		writeDirectiveLine(out, everyNote, "@"+everyName+" "+formatFloat(c.Every))
+		writeFormatComments(out, 0, everyNote.Leading)
+		out.WriteByte('@')
+		out.WriteString(everyName)
+		out.WriteByte(' ')
+		writeFormatFloat(out, c.Every)
+		writeFormatTrailing(out, everyNote.Trailing, everyNote.HasTrailing)
+		out.WriteByte('\n')
 	}
 }
 
@@ -335,7 +484,12 @@ func writeTicksFormat(out *strings.Builder, name string, tk *scan.Tick, xmin int
 	switch tk.Kind {
 	case scan.TickOff:
 		if !remark.IsEmpty() {
-			writeDirectiveLine(out, remark, "@"+name+" off")
+			writeFormatComments(out, 0, remark.Leading)
+			out.WriteByte('@')
+			out.WriteString(name)
+			out.WriteString(" off")
+			writeFormatTrailing(out, remark.Trailing, remark.HasTrailing)
+			out.WriteByte('\n')
 		}
 	case scan.TickLabels:
 		writeFormatComments(out, 0, remark.Leading)
@@ -356,7 +510,7 @@ func writeTicksFormat(out *strings.Builder, name string, tk *scan.Tick, xmin int
 		out.WriteByte('@')
 		out.WriteString(name)
 		out.WriteByte(' ')
-		out.WriteString(formatFloat(start))
+		writeFormatFloat(out, start)
 		if tk.Fixed || tk.Step != 1.0 || tk.DP != 0 {
 			padded := strconv.FormatFloat(tk.Step, 'f', tk.DP, 64)
 			spelling := formatFloat(tk.Step)
@@ -394,9 +548,6 @@ func writeLaneLine(out *strings.Builder, lane *scan.Lane) (int, int, bool) {
 	var colAt, colWidth int
 	if hasCol {
 		colAt = out.Len()
-		// Note: out.String()[nameStart:] allocates a copy if we aren't careful,
-		// so measure from what we wrote? Actually strings.Builder.String() in Go
-		// shares the underlying buffer with zero allocation!
 		colWidth = utf8.RuneCountInString(out.String()[nameStart:])
 	}
 
@@ -417,11 +568,11 @@ func writeLaneLine(out *strings.Builder, lane *scan.Lane) (int, int, bool) {
 	}
 	if lane.Period != 1.0 {
 		out.WriteString(" ; period=")
-		out.WriteString(formatFloat(lane.Period))
+		writeFormatFloat(out, lane.Period)
 	}
 	if lane.Phase != 0.0 {
 		out.WriteString(" ; phase=")
-		out.WriteString(formatFloat(lane.Phase))
+		writeFormatFloat(out, lane.Phase)
 	}
 	if lane.HasNode {
 		out.WriteString(" ; node=")

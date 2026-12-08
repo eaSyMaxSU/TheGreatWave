@@ -1,6 +1,7 @@
 package wave
 
 import (
+	"errors"
 	"math"
 	"strconv"
 
@@ -377,7 +378,7 @@ func (p *pathParser) number() (float64, *errs.Error) {
 		}
 	}
 	value, err := strconv.ParseFloat(p.bytes[start:p.pos], 64)
-	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || math.Abs(value) > maxPathCoordinate {
+	if (err != nil && !errors.Is(err, strconv.ErrRange)) || math.IsNaN(value) || math.IsInf(value, 0) || math.Abs(value) > maxPathCoordinate {
 		return 0, p.err("coordinate is out of range")
 	}
 	p.canComma = true
