@@ -3,7 +3,6 @@
 package gtl
 
 import (
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/scan"
-	"github.com/eaSyMaxSU/TheGreatWave/internal/svgw"
 )
 
 const (
@@ -199,6 +197,7 @@ func Parse(source string) (*Netlist, *errs.Error) {
 				HasTrailing: first.HasTrailing,
 			},
 		},
+		Gates: make([]Gate, 0, min(len(lines)-1, maxGates)),
 	}
 	for _, line := range lines[1:] {
 		if line.Text == "" {
@@ -370,9 +369,9 @@ func parseGate(line scan.RawLine) (Gate, *errs.Error) {
 
 func countPhrase(n int, noun string) string {
 	if n == 1 {
-		return fmt.Sprintf("1 %s", noun)
+		return "1 " + noun
 	}
-	return fmt.Sprintf("%d %ss", n, noun)
+	return strconv.Itoa(n) + " " + noun + "s"
 }
 
 func parseOperand(token string, quoted bool) Operand {
@@ -471,64 +470,72 @@ func namesBefore(gates []Gate, index int) string {
 
 // Format renders net as canonical, human-readable .tgw source, preserving comments.
 func Format(net *Netlist) string {
-	var out []byte
-	out = appendComments(out, net.Notes.Gtl.Leading)
-	out = append(out, "@gtl"...)
-	out = appendTrailing(out, net.Notes.Gtl.Trailing, net.Notes.Gtl.HasTrailing)
-	out = append(out, '\n')
+	if net == nil {
+		return ""
+	}
+	var out strings.Builder
+	est := 32 + len(net.Title) + len(net.Footer) + len(net.Gates)*32
+	out.Grow(est)
+	writeComments(&out, net.Notes.Gtl.Leading)
+	out.WriteString("@gtl")
+	writeTrailing(&out, net.Notes.Gtl.Trailing, net.Notes.Gtl.HasTrailing)
+	out.WriteByte('\n')
 	if net.HasTitle {
-		out = appendDirective(out, net.Notes.Title, "title", net.Title)
+		writeDirective(&out, net.Notes.Title, "title", net.Title)
 	}
 	if net.HasFooter {
-		out = appendDirective(out, net.Notes.Footer, "footer", net.Footer)
+		writeDirective(&out, net.Notes.Footer, "footer", net.Footer)
 	}
 	if len(net.Gates) > 0 {
-		out = append(out, '\n')
+		out.WriteByte('\n')
 	}
 	for i := range net.Gates {
 		gate := &net.Gates[i]
-		out = appendComments(out, gate.Leading)
-		out = append(out, gate.Kind.Name()...)
+		writeComments(&out, gate.Leading)
+		out.WriteString(gate.Kind.Name())
 		for _, input := range gate.Inputs {
-			out = append(out, ' ')
-			out = appendOperand(out, input)
+			out.WriteByte(' ')
+			writeOperand(&out, input)
 		}
-		out = append(out, " ->"...)
+		out.WriteString(" ->")
 		for _, output := range gate.Outputs {
-			out = append(out, ' ')
-			out = appendName(out, output)
+			out.WriteByte(' ')
+			writeName(&out, output)
 		}
-		out = appendTrailing(out, gate.Trailing, gate.HasTrailing)
-		out = append(out, '\n')
+		writeTrailing(&out, gate.Trailing, gate.HasTrailing)
+		out.WriteByte('\n')
 	}
-	out = appendComments(out, net.Notes.End)
-	return string(out)
+	writeComments(&out, net.Notes.End)
+	return out.String()
 }
 
-func appendDirective(out []byte, remark scan.Remark, key, value string) []byte {
-	out = appendComments(out, remark.Leading)
-	out = append(out, '@')
-	out = append(out, key...)
+func writeDirective(out *strings.Builder, remark scan.Remark, key, value string) {
+	writeComments(out, remark.Leading)
+	out.WriteByte('@')
+	out.WriteString(key)
 	if value != "" {
-		out = append(out, ' ')
-		out = appendPhrase(out, value)
+		out.WriteByte(' ')
+		writePhrase(out, value)
 	}
-	out = appendTrailing(out, remark.Trailing, remark.HasTrailing)
-	return append(out, '\n')
+	writeTrailing(out, remark.Trailing, remark.HasTrailing)
+	out.WriteByte('\n')
 }
 
-func appendOperand(out []byte, op Operand) []byte {
+func writeOperand(out *strings.Builder, op Operand) {
 	if op.IsConst {
-		return svgw.AppendI64(out, op.Const)
+		var numArr [24]byte
+		out.Write(strconv.AppendInt(numArr[:0], op.Const, 10))
+		return
 	}
-	return appendName(out, op.Name)
+	writeName(out, op.Name)
 }
 
-func appendName(out []byte, name string) []byte {
+func writeName(out *strings.Builder, name string) {
 	if nameNeedsQuotes(name) {
-		return appendQuoted(out, name)
+		writeQuoted(out, name)
+	} else {
+		out.WriteString(name)
 	}
-	return append(out, name...)
 }
 
 func nameNeedsQuotes(name string) bool {
@@ -550,68 +557,70 @@ func nameNeedsQuotes(name string) bool {
 	return false
 }
 
-func appendPhrase(out []byte, text string) []byte {
+func writePhrase(out *strings.Builder, text string) {
 	if text == "" || strings.TrimSpace(text) != text {
-		return appendQuoted(out, text)
+		writeQuoted(out, text)
+		return
 	}
 	for _, r := range text {
 		if unicode.IsControl(r) {
-			return appendQuoted(out, text)
+			writeQuoted(out, text)
+			return
 		}
 		switch r {
 		case '#', '"', '\'', '\\':
-			return appendQuoted(out, text)
+			writeQuoted(out, text)
+			return
 		}
 	}
-	return append(out, text...)
+	out.WriteString(text)
 }
 
-func appendQuoted(out []byte, value string) []byte {
+func writeQuoted(out *strings.Builder, value string) {
 	const hexDigits = "0123456789abcdef"
-	out = append(out, '"')
+	out.WriteByte('"')
 	for _, r := range value {
 		switch r {
 		case '"':
-			out = append(out, `\"`...)
+			out.WriteString(`\"`)
 		case '\\':
-			out = append(out, `\\`...)
+			out.WriteString(`\\`)
 		case '\n':
-			out = append(out, `\n`...)
+			out.WriteString(`\n`)
 		case '\r':
-			out = append(out, `\r`...)
+			out.WriteString(`\r`)
 		case '\t':
-			out = append(out, `\t`...)
+			out.WriteString(`\t`)
 		default:
 			if r >= 0 && r <= 0x1f {
-				out = append(out, `\u00`...)
-				out = append(out, hexDigits[(r>>4)&0xf], hexDigits[r&0xf])
+				out.WriteString(`\u00`)
+				out.WriteByte(hexDigits[(r>>4)&0xf])
+				out.WriteByte(hexDigits[r&0xf])
 			} else {
-				out = utf8.AppendRune(out, r)
+				out.WriteRune(r)
 			}
 		}
 	}
-	return append(out, '"')
+	out.WriteByte('"')
 }
 
-func appendComments(out []byte, comments []string) []byte {
+func writeComments(out *strings.Builder, comments []string) {
 	for _, comment := range comments {
-		out = append(out, '#')
+		out.WriteByte('#')
 		if comment != "" {
-			out = append(out, ' ')
-			out = append(out, comment...)
+			out.WriteByte(' ')
+			out.WriteString(comment)
 		}
-		out = append(out, '\n')
+		out.WriteByte('\n')
 	}
-	return out
 }
 
-func appendTrailing(out []byte, trailing string, hasTrailing bool) []byte {
+func writeTrailing(out *strings.Builder, trailing string, hasTrailing bool) {
 	if hasTrailing {
-		out = append(out, " #"...)
+		out.WriteString(" #")
 		if trailing != "" {
-			out = append(out, ' ')
-			out = append(out, trailing...)
+			out.WriteByte(' ')
+			out.WriteString(trailing)
 		}
 	}
-	return out
 }

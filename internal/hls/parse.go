@@ -3,7 +3,6 @@
 package hls
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 	"unicode"
@@ -348,7 +347,7 @@ func parseOp(text string, at int, earlier []Op) (Op, *errs.Error) {
 	case '/':
 		kind = KindDiv
 	default:
-		return Op{}, errs.Errorf(at, "unknown operator %q; operators are +, -, *, /", string(symbol))
+		return Op{}, errs.Errorf(at, "unknown operator \"%s\"; operators are +, -, *, /", string(symbol))
 	}
 
 	rest := text[after:]
@@ -406,7 +405,7 @@ func parseOperand(tok scan.Token, at int, earlier []Op) (Operand, *errs.Error) {
 	token := tok.Text
 	if !tok.Quoted && (token == "->" || strings.HasPrefix(token, "!") ||
 		token == "+" || token == "-" || token == "*" || token == "/") {
-		return Operand{}, errs.Errorf(at, "unknown operand %q; results are %s", token, nameList(earlier))
+		return Operand{}, errs.Errorf(at, "unknown operand \"%s\"; results are %s", token, nameList(earlier))
 	}
 	if !tok.Quoted {
 		if value, ok := parseConst(token); ok {
@@ -474,7 +473,7 @@ func resolve(schedule *Schedule) *errs.Error {
 	ready := make(map[string]uint32, len(schedule.Ops))
 	for index, op := range schedule.Ops {
 		if _, exists := ready[op.Result]; exists {
-			return errs.Errorf(op.At, "duplicate result %q", op.Result)
+			return errs.Errorf(op.At, "duplicate result \"%s\"", op.Result)
 		}
 		for _, operand := range [2]Operand{op.Left, op.Right} {
 			name, ok := OperandName(operand)
@@ -494,7 +493,7 @@ func resolve(schedule *Schedule) *errs.Error {
 				if knownReady {
 					cycle = readyAt
 				}
-				return errs.Errorf(op.At, "result %q is not ready until cycle %d; results are %s", name, cycle, known)
+				return errs.Errorf(op.At, "result \"%s\" is not ready until cycle %d; results are %s", name, cycle, known)
 			}
 		}
 		ready[op.Result] = op.Cycle + op.Latency
@@ -519,7 +518,12 @@ func nameList(ops []Op) string {
 // Format returns the canonical .tgw source representation of schedule,
 // preserving comments and extending cycle headers through CycleCount.
 func Format(schedule *Schedule) string {
+	if schedule == nil {
+		return ""
+	}
 	var out strings.Builder
+	est := 32 + len(schedule.Title) + len(schedule.Footer) + int(schedule.CycleCount)*8 + len(schedule.Ops)*24
+	out.Grow(est)
 	writeComments(&out, schedule.Notes.HLS.Leading)
 	out.WriteString("@hls")
 	writeTrailing(&out, schedule.Notes.HLS.Trailing, schedule.Notes.HLS.HasTrailing)
@@ -533,21 +537,31 @@ func Format(schedule *Schedule) string {
 	if schedule.CycleCount > 0 {
 		out.WriteByte('\n')
 	}
+	var numArr [24]byte
+	cycleIdx := 0
+	opIdx := 0
 	for cycle := uint32(0); cycle < schedule.CycleCount; cycle++ {
-		if header, ok := findCycle(schedule.Cycles, cycle); ok {
+		for cycleIdx < len(schedule.Cycles) && schedule.Cycles[cycleIdx].Index < cycle {
+			cycleIdx++
+		}
+		if cycleIdx < len(schedule.Cycles) && schedule.Cycles[cycleIdx].Index == cycle {
+			header := &schedule.Cycles[cycleIdx]
+			cycleIdx++
 			writeComments(&out, header.Leading)
-			out.WriteString(strconv.FormatUint(uint64(cycle), 10))
+			out.Write(strconv.AppendUint(numArr[:0], uint64(cycle), 10))
 			out.WriteByte(':')
 			writeTrailing(&out, header.Trailing, header.HasTrailing)
 			out.WriteByte('\n')
 		} else {
-			out.WriteString(strconv.FormatUint(uint64(cycle), 10))
+			out.Write(strconv.AppendUint(numArr[:0], uint64(cycle), 10))
 			out.WriteString(":\n")
 		}
-		for _, op := range schedule.Ops {
-			if op.Cycle != cycle {
-				continue
-			}
+		for opIdx < len(schedule.Ops) && schedule.Ops[opIdx].Cycle < cycle {
+			opIdx++
+		}
+		for opIdx < len(schedule.Ops) && schedule.Ops[opIdx].Cycle == cycle {
+			op := &schedule.Ops[opIdx]
+			opIdx++
 			writeComments(&out, op.Leading)
 			out.WriteString("  ")
 			out.WriteByte(op.Kind.Symbol())
@@ -559,7 +573,7 @@ func Format(schedule *Schedule) string {
 			writeResult(&out, op.Result)
 			if op.Latency != 1 {
 				out.WriteString(" !")
-				out.WriteString(strconv.FormatUint(uint64(op.Latency), 10))
+				out.Write(strconv.AppendUint(numArr[:0], uint64(op.Latency), 10))
 			}
 			writeTrailing(&out, op.Trailing, op.HasTrailing)
 			out.WriteByte('\n')
@@ -567,15 +581,6 @@ func Format(schedule *Schedule) string {
 	}
 	writeComments(&out, schedule.Notes.End)
 	return out.String()
-}
-
-func findCycle(cycles []Cycle, index uint32) (Cycle, bool) {
-	for _, c := range cycles {
-		if c.Index == index {
-			return c, true
-		}
-	}
-	return Cycle{}, false
 }
 
 func writeDirective(out *strings.Builder, remark scan.Remark, key, value string) {
@@ -592,7 +597,8 @@ func writeDirective(out *strings.Builder, remark scan.Remark, key, value string)
 
 func writeOperand(out *strings.Builder, op Operand) {
 	if op.IsConst {
-		out.WriteString(strconv.FormatInt(op.Const, 10))
+		var numArr [24]byte
+		out.Write(strconv.AppendInt(numArr[:0], op.Const, 10))
 		return
 	}
 	writeResult(out, op.Name)
@@ -640,6 +646,7 @@ func writePhrase(out *strings.Builder, text string) {
 }
 
 func writeQuoted(out *strings.Builder, value string) {
+	const hexDigits = "0123456789abcdef"
 	out.WriteByte('"')
 	for _, r := range value {
 		switch r {
@@ -655,7 +662,9 @@ func writeQuoted(out *strings.Builder, value string) {
 			out.WriteString(`\t`)
 		default:
 			if r >= 0 && r <= 0x1f {
-				fmt.Fprintf(out, `\u%04x`, r)
+				out.WriteString(`\u00`)
+				out.WriteByte(hexDigits[(r>>4)&0xf])
+				out.WriteByte(hexDigits[r&0xf])
 			} else {
 				out.WriteRune(r)
 			}

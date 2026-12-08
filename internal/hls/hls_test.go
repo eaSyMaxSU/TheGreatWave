@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/eaSyMaxSU/TheGreatWave/internal/draw"
+	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 	"github.com/eaSyMaxSU/TheGreatWave/scheme"
 )
 
@@ -596,6 +599,23 @@ func TestUnicodeWidthsAndEmptyTitleFooter(t *testing.T) {
 	}
 }
 
+func findRustBinary(root string) string {
+	if env := os.Getenv("TGW_RUST_REF"); env != "" {
+		if _, err := os.Stat(env); err == nil {
+			return env
+		}
+	}
+	name := "tgw"
+	if runtime.GOOS == "windows" {
+		name = "tgw.exe"
+	}
+	cand := filepath.Join(root, "target", "release", name)
+	if _, err := os.Stat(cand); err == nil {
+		return cand
+	}
+	return ""
+}
+
 func TestReferenceOutputParity(t *testing.T) {
 	root := repoRoot(t)
 
@@ -614,18 +634,18 @@ func TestReferenceOutputParity(t *testing.T) {
 		t.Fatalf("examples/hls.svg mismatch (got %d bytes, want %d bytes)", len(exGot), len(exExpected))
 	}
 
-	refRoot := `C:\Users\maxsu\.gemini\antigravity-cli\brain\a4d5046f-e9d5-451d-9f62-ddab1d328ee2\scratch\ref_out`
-	if _, statErr := os.Stat(refRoot); statErr != nil {
-		t.Skipf("reference output dir not present (%v)", statErr)
+	rustBin := findRustBinary(root)
+	if rustBin == "" {
+		t.Skip("Rust reference binary not built (set TGW_RUST_REF or run cargo build --release)")
 	}
 
 	type target struct {
 		srcRel string
-		refRel string
+		name   string
 	}
 	targets := []target{
-		{filepath.Join("examples", "hls.tgw"), filepath.Join("examples", "hls")},
-		{filepath.Join("tests", "fixtures", "hls.tgw"), filepath.Join("tests", "fixtures", "hls")},
+		{filepath.Join("examples", "hls.tgw"), "examples/hls"},
+		{filepath.Join("tests", "fixtures", "hls.tgw"), "tests/fixtures/hls"},
 	}
 	hlsDir := filepath.Join(root, "tests", "fixtures", "hls")
 	entries, err := os.ReadDir(hlsDir)
@@ -637,15 +657,16 @@ func TestReferenceOutputParity(t *testing.T) {
 			stem := strings.TrimSuffix(entry.Name(), ".tgw")
 			targets = append(targets, target{
 				filepath.Join("tests", "fixtures", "hls", entry.Name()),
-				filepath.Join("tests", "fixtures", "hls", stem),
+				"tests/fixtures/hls/" + stem,
 			})
 		}
 	}
 
+	tmpDir := t.TempDir()
 	for _, tgt := range targets {
-		tgt := tgt
-		t.Run(tgt.refRel, func(t *testing.T) {
-			srcBytes, err := os.ReadFile(filepath.Join(root, tgt.srcRel))
+		t.Run(tgt.name, func(t *testing.T) {
+			srcPath := filepath.Join(root, tgt.srcRel)
+			srcBytes, err := os.ReadFile(srcPath)
 			if err != nil {
 				t.Fatalf("read source %s: %v", tgt.srcRel, err)
 			}
@@ -655,47 +676,146 @@ func TestReferenceOutputParity(t *testing.T) {
 			}
 			scene := ComputeLayout(sched)
 
-			// 1. Compact SVG (minus CLI trailing \n).
-			wantSVG, err := os.ReadFile(filepath.Join(refRoot, tgt.refRel+".svg"))
-			if err != nil {
-				t.Fatalf("read ref svg: %v", err)
+			runRust := func(args ...string) []byte {
+				outPath := filepath.Join(tmpDir, "out.tmp")
+				allArgs := append(append([]string{}, args...), srcPath, "-o", outPath)
+				cmd := exec.Command(rustBin, allArgs...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("rust %v failed: %v\n%s", allArgs, err, out)
+				}
+				b, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatalf("read rust output: %v", err)
+				}
+				return b
 			}
-			wantSVG = bytes.TrimSuffix(wantSVG, []byte("\n"))
+
+			// 1. Compact SVG (minus CLI trailing \n).
+			wantSVG := bytes.TrimSuffix(runRust(), []byte("\n"))
 			gotSVG, writeErr := Write(sched, scene, nil, 0, &scheme.Light)
 			if writeErr != nil {
 				t.Fatalf("Write(indent=0): %v", writeErr)
 			}
 			if !bytes.Equal(gotSVG, wantSVG) {
-				t.Fatalf("SVG mismatch for %s:\ngot (%d):\n%s\nwant (%d):\n%s",
-					tgt.refRel, len(gotSVG), gotSVG, len(wantSVG), wantSVG)
+				t.Fatalf("SVG mismatch for %s (got %d, want %d)", tgt.name, len(gotSVG), len(wantSVG))
 			}
 
-			// 2. Indented SVG (indent=2, both minus trailing \n).
-			wantIndent2, err := os.ReadFile(filepath.Join(refRoot, tgt.refRel+".indent2.svg"))
-			if err != nil {
-				t.Fatalf("read ref indent2.svg: %v", err)
-			}
-			wantIndent2Trim := bytes.TrimSuffix(wantIndent2, []byte("\n"))
+			// 2. Indented SVG (indent=2).
+			wantIndent2 := runRust("--indent", "2")
 			gotIndent2, writeErr := Write(sched, scene, nil, 2, &scheme.Light)
 			if writeErr != nil {
 				t.Fatalf("Write(indent=2): %v", writeErr)
 			}
-			gotIndent2Trim := bytes.TrimSuffix(gotIndent2, []byte("\n"))
-			if !bytes.Equal(gotIndent2Trim, wantIndent2Trim) {
-				t.Fatalf("indent2.svg mismatch for %s:\ngot (%d):\n%s\nwant (%d):\n%s",
-					tgt.refRel, len(gotIndent2Trim), gotIndent2Trim, len(wantIndent2Trim), wantIndent2Trim)
+			if !bytes.Equal(gotIndent2, wantIndent2) {
+				t.Fatalf("indent2.svg mismatch for %s (got %d, want %d)", tgt.name, len(gotIndent2), len(wantIndent2))
 			}
 
 			// 3. Canonical .tgw output.
-			wantConv, err := os.ReadFile(filepath.Join(refRoot, tgt.refRel+".convert.tgw"))
-			if err != nil {
-				t.Fatalf("read ref convert.tgw: %v", err)
-			}
+			wantConv := runRust("--convert")
 			gotConv := []byte(Format(sched))
 			if !bytes.Equal(gotConv, wantConv) {
 				t.Fatalf("convert.tgw mismatch for %s:\ngot:\n%q\nwant:\n%q",
-					tgt.refRel, string(gotConv), string(wantConv))
+					tgt.name, string(gotConv), string(wantConv))
 			}
 		})
+	}
+}
+
+func TestHLSErrorRawQuotingParity(t *testing.T) {
+	// Regression test for Rust src/hls.rs raw `"{...}"` formatting (no Go %q escaping).
+	cases := []struct {
+		source string
+		want   string
+	}{
+		{"@hls\n0:\n  \\ a b -> s\n", `unknown operator "\"; operators are +, -, *, /`},
+		{"@hls\n0:\n  \"\" a b -> s\n", `unknown operator """; operators are +, -, *, /`},
+		{"@hls\n0:\n  + !a\\b c -> s\n", `unknown operand "!a\b"; results are none`},
+		{"@hls\n0:\n  + a b -> \"x\\\"y\"\n1:\n  + c d -> \"x\\\"y\"\n", `duplicate result "x"y"`},
+		{"@hls\n0:\n  + a b -> \"x\\\"y\"\n  + \"x\\\"y\" c -> t\n", `result "x"y" is not ready until cycle 1; results are x"y`},
+	}
+	for _, tc := range cases {
+		_, err := Parse(tc.source)
+		if err == nil {
+			t.Fatalf("%q: expected error %q, got nil", tc.source, tc.want)
+		}
+		if err.Message != tc.want {
+			t.Fatalf("%q:\ngot : %q\nwant: %q", tc.source, err.Message, tc.want)
+		}
+	}
+}
+
+func TestNilSafetyAndRetainedZeroAllocs(t *testing.T) {
+	if Format(nil) != "" {
+		t.Fatalf("Format(nil) != empty")
+	}
+	if s := ComputeLayout(nil); s == nil || s.Width <= 0 || s.Height <= 0 {
+		t.Fatalf("ComputeLayout(nil) = %+v", s)
+	}
+	if out, err := Write(nil, nil, nil, 0, nil); err != nil || !bytes.HasPrefix(out, []byte("<svg ")) {
+		t.Fatalf("Write(nil, nil) failed: err=%v", err)
+	}
+
+	sched, err := Parse(scaledSchedule)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	scene := ComputeLayout(sched)
+	smallOut, werr := Write(sched, scene, make([]byte, 0, 64), 0, &scheme.Light)
+	if werr != nil {
+		t.Fatalf("Write small buf: %v", werr)
+	}
+	wantOut, _ := Write(sched, scene, nil, 0, &scheme.Light)
+	if !bytes.Equal(smallOut, wantOut) {
+		t.Fatalf("small-buffer output differs")
+	}
+
+	// Retained warm-buffer Write must do 0 allocations (guards against numArr heap escape).
+	buf := make([]byte, 0, cap(smallOut))
+	allocs := testing.AllocsPerRun(20, func() {
+		var e *errs.Error
+		buf, e = Write(sched, scene, buf[:0], 0, &scheme.Light)
+		if e != nil {
+			t.Fatal(e)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("retained Write allocated %.1f times, want 0", allocs)
+	}
+}
+
+func TestHLSBoundaryAndConstEdgeCases(t *testing.T) {
+	// Cycle 0 with latency 64 fills exactly 64 cycles (boundary max).
+	sched, err := Parse("@hls\n0:\n  / a b -> y !64\n")
+	if err != nil {
+		t.Fatalf("0 + !64 should succeed: %v", err)
+	}
+	if sched.CycleCount != 64 {
+		t.Fatalf("CycleCount = %d, want 64", sched.CycleCount)
+	}
+	// -0 is Const(0), -01 and i64 overflow 9223372036854775808 are Names, MinInt64 is Const.
+	s2, err := Parse("@hls\n0:\n  + -0 -01 -> s0\n  - 9223372036854775808 -9223372036854775808 -> s1\n")
+	if err != nil {
+		t.Fatalf("const edge parse failed: %v", err)
+	}
+	if !s2.Ops[0].Left.IsConst || s2.Ops[0].Left.Const != 0 {
+		t.Fatalf("-0 -> %+v, want Const(0)", s2.Ops[0].Left)
+	}
+	if s2.Ops[0].Right.IsConst || s2.Ops[0].Right.Name != "-01" {
+		t.Fatalf("-01 -> %+v, want Name(-01)", s2.Ops[0].Right)
+	}
+	if s2.Ops[1].Left.IsConst || s2.Ops[1].Left.Name != "9223372036854775808" {
+		t.Fatalf("overflow -> %+v, want Name", s2.Ops[1].Left)
+	}
+	if !s2.Ops[1].Right.IsConst || s2.Ops[1].Right.Const != -9223372036854775808 {
+		t.Fatalf("MinInt64 -> %+v, want Const(MinInt64)", s2.Ops[1].Right)
+	}
+	// Format twice idempotence and SVG equivalence.
+	fmt1 := Format(s2)
+	s2re, err := Parse(fmt1)
+	if err != nil || Format(s2re) != fmt1 {
+		t.Fatalf("const edge format not idempotent: err=%v", err)
+	}
+	if renderToString(t, fmt1, 0, &scheme.Light) != renderToString(t, "@hls\n0:\n  + -0 -01 -> s0\n  - 9223372036854775808 -9223372036854775808 -> s1\n", 0, &scheme.Light) {
+		t.Fatalf("const edge SVG differs after Format")
 	}
 }

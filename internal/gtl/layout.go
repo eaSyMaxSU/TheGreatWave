@@ -75,19 +75,22 @@ type Scene struct {
 }
 
 type pinName struct {
-	text string
-	role Role
+	text  string
+	role  Role
+	valid bool
 }
 
 type draft struct {
-	w      int64
-	h      int64
-	stack  int64
-	inOff  []int64
-	outOff int64
-	names  []*pinName
-	result string
-	live   bool
+	w        int64
+	h        int64
+	stack    int64
+	inOff    [maxPorts]int64
+	inLen    int
+	outOff   int64
+	names    [maxPorts]pinName
+	namesLen int
+	result   string
+	live     bool
 }
 
 type pathKind uint8
@@ -165,21 +168,21 @@ func body(kind Kind) (int64, int64) {
 	}
 }
 
-func entryOffsets(kind Kind, h int64, n int) []int64 {
+func fillEntryOffsets(dst *[maxPorts]int64, kind Kind, h int64, n int) int {
+	limit := min(max(n, 1), maxPorts)
 	if kind == KindMux {
-		rows := []int64{h + selectDrop, h * 3 / 10, h - h*3/10}
-		limit := max(n, 1)
-		if limit < len(rows) {
-			rows = rows[:limit]
+		rows := [3]int64{h + selectDrop, h * 3 / 10, h - h*3/10}
+		if limit > len(rows) {
+			limit = len(rows)
 		}
-		return rows
+		copy(dst[:limit], rows[:limit])
+		return limit
 	}
-	m := int64(max(n, 1))
-	rows := make([]int64, m)
+	m := int64(limit)
 	for i := int64(1); i <= m; i++ {
-		rows[i-1] = (2*i - 1) * h / (2 * m)
+		dst[i-1] = (2*i - 1) * h / (2 * m)
 	}
-	return rows
+	return limit
 }
 
 func exitDX(kind Kind, w int64) int64 {
@@ -189,20 +192,23 @@ func exitDX(kind Kind, w int64) int64 {
 	return w
 }
 
-func tail(kind Kind, x, y, w, h int64, port int, entry int64) []draw.Point {
+func appendTail(dst []draw.Point, kind Kind, x, y, w, h int64, port int, entry int64) []draw.Point {
 	if kind == KindMux && port == 0 {
 		mid := x + w/2
-		return []draw.Point{{X: mid, Y: entry}, {X: mid, Y: y + h - 8}}
+		return append(dst, draw.Point{X: mid, Y: entry}, draw.Point{X: mid, Y: y + h - 8})
 	}
 	var depth int64 = 4
 	if kind == KindOr || kind == KindNor || kind == KindXor || kind == KindXnor {
 		depth = 12
 	}
-	return []draw.Point{{X: x + depth, Y: entry}}
+	return append(dst, draw.Point{X: x + depth, Y: entry})
 }
 
 // ComputeLayout computes deterministic integer-grid geometry for net.
 func ComputeLayout(net *Netlist) *Scene {
+	if net == nil {
+		net = &Netlist{}
+	}
 	var head int64
 	if net.HasTitle {
 		head = 36
@@ -226,19 +232,43 @@ func ComputeLayout(net *Netlist) *Scene {
 
 	// Vertical placement, column by column.
 	top := make([]int64, len(drafts))
-	cols := make([][]int, maxCol+1)
+	colCounts := make([]int, maxCol+1)
 	for i := range drafts {
-		cols[column(i)] = append(cols[column(i)], i)
+		colCounts[column(i)]++
 	}
+	colSlab := make([]int, len(drafts))
+	cols := make([][]int, maxCol+1)
+	off := 0
+	for c, cnt := range colCounts {
+		cols[c] = colSlab[off : off : off+cnt]
+		off += cnt
+	}
+	for i := range drafts {
+		c := column(i)
+		cols[c] = append(cols[c], i)
+	}
+
+	feedCounts := make([]int, len(drafts))
+	for _, l := range rawLinks {
+		feedCounts[l.to]++
+	}
+	feedSlab := make([]feedEdge, len(rawLinks))
 	feeds := make([][]feedEdge, len(drafts))
+	off = 0
+	for g, cnt := range feedCounts {
+		feeds[g] = feedSlab[off : off : off+cnt]
+		off += cnt
+	}
 	for _, l := range rawLinks {
 		feeds[l.to] = append(feeds[l.to], feedEdge{from: l.from, port: l.port})
 	}
+
 	wanted := make([]int64, len(drafts))
 	hasWanted := make([]bool, len(drafts))
+	var keyed []keyedGate
 	for col := 1; col < len(cols); col++ {
 		members := cols[col]
-		keyed := make([]keyedGate, 0, len(members))
+		keyed = keyed[:0]
 		previous := int64(math.MinInt64) / 4
 		for _, index := range members {
 			feed := feeds[index]
@@ -267,8 +297,7 @@ func ComputeLayout(net *Netlist) *Scene {
 		})
 		hasFloor := false
 		var floor int64
-		order := make([]int, 0, len(keyed))
-		for _, item := range keyed {
+		for i, item := range keyed {
 			index := item.index
 			var y int64
 			switch {
@@ -284,9 +313,8 @@ func ComputeLayout(net *Netlist) *Scene {
 			top[index] = y
 			floor = y + drafts[index].stack + rowGap
 			hasFloor = true
-			order = append(order, index)
+			members[i] = index
 		}
-		cols[col] = order
 	}
 
 	// Corridor routing for column-skipping wires.
@@ -550,9 +578,9 @@ func ComputeLayout(net *Netlist) *Scene {
 			tagW = draw.Measure(d.result, netFont, false) + 16
 		}
 		rightPad[c] = max(rightPad[c], tagW)
-		for _, pn := range d.names {
-			if pn != nil {
-				leftPad[c] = max(leftPad[c], pillW(pn.text)+stubLen+10)
+		for p := 0; p < d.namesLen; p++ {
+			if d.names[p].valid {
+				leftPad[c] = max(leftPad[c], pillW(d.names[p].text)+stubLen+10)
 			}
 		}
 	}
@@ -580,6 +608,32 @@ func ComputeLayout(net *Netlist) *Scene {
 		}
 	}
 
+	estWires := len(routed)
+	estPills := 0
+	estNets := 0
+	estPts := len(routed) * 8
+	estMuxData := 0
+	for index := range drafts {
+		d := &drafts[index]
+		if net.Gates[index].Kind == KindMux && d.inLen > 1 {
+			estMuxData += d.inLen - 1
+		}
+		for p := 0; p < d.namesLen; p++ {
+			if d.names[p].valid {
+				estPills++
+				estWires++
+				estPts += 4
+			}
+		}
+		if d.live {
+			estPills++
+			estWires++
+			estPts += 2
+		} else {
+			estNets++
+		}
+	}
+
 	scene := &Scene{
 		Width:     max(x, 64),
 		HasTitle:  net.HasTitle,
@@ -588,17 +642,25 @@ func ComputeLayout(net *Netlist) *Scene {
 		HasFooter: net.HasFooter,
 		Footer:    net.Footer,
 		Gates:     make([]Symbol, 0, len(drafts)),
+		Wires:     make([][]draw.Point, 0, estWires),
+		Pills:     make([]Pill, 0, estPills),
+		Nets:      make([]NetLabel, 0, estNets),
+	}
+	var muxDataSlab []int64
+	if estMuxData > 0 {
+		muxDataSlab = make([]int64, 0, estMuxData)
 	}
 	for index := range drafts {
 		d := &drafts[index]
 		gate := &net.Gates[index]
 		gx, gy := colX[column(index)], top[index]
 		var data []int64
-		if gate.Kind == KindMux && len(d.inOff) > 1 {
-			data = make([]int64, len(d.inOff)-1)
-			for i, off := range d.inOff[1:] {
-				data[i] = gy + off
+		if gate.Kind == KindMux && d.inLen > 1 {
+			mStart := len(muxDataSlab)
+			for i := 1; i < d.inLen; i++ {
+				muxDataSlab = append(muxDataSlab, gy+d.inOff[i])
 			}
+			data = muxDataSlab[mStart:len(muxDataSlab):len(muxDataSlab)]
 		}
 		scene.Gates = append(scene.Gates, Symbol{
 			X:     gx,
@@ -612,7 +674,18 @@ func ComputeLayout(net *Netlist) *Scene {
 	}
 
 	// Gate-to-gate wires, with a dot wherever one net branches.
+	ptSlab := make([]draw.Point, 0, estPts)
+	netCounts := make([]int, len(drafts))
+	for i := range routed {
+		netCounts[routed[i].from]++
+	}
+	netWireSlab := make([][]draw.Point, len(routed))
 	byNet := make([][][]draw.Point, len(drafts))
+	off = 0
+	for g, cnt := range netCounts {
+		byNet[g] = netWireSlab[off : off : off+cnt]
+		off += cnt
+	}
 	for i := range routed {
 		link := &routed[i]
 		from := &drafts[link.from]
@@ -635,32 +708,35 @@ func ComputeLayout(net *Netlist) *Scene {
 		if tc > 0 {
 			downX = trackBase[tc-1] + int64(link.down)*trackStep
 		}
-		points := make([]draw.Point, 0, 8)
-		points = append(points, start)
+		pStart := len(ptSlab)
+		ptSlab = append(ptSlab, start)
 		switch link.path {
 		case pathNext:
-			points = append(points, draw.Point{X: upX, Y: exitY}, draw.Point{X: upX, Y: enterY})
+			ptSlab = append(ptSlab, draw.Point{X: upX, Y: exitY}, draw.Point{X: upX, Y: enterY})
 		case pathThrough:
-			points = append(points, draw.Point{X: downX, Y: exitY}, draw.Point{X: downX, Y: enterY})
+			ptSlab = append(ptSlab, draw.Point{X: downX, Y: exitY}, draw.Point{X: downX, Y: enterY})
 		case pathDetour:
-			points = append(
-				points,
+			ptSlab = append(
+				ptSlab,
 				draw.Point{X: upX, Y: exitY},
 				draw.Point{X: upX, Y: link.corridor},
 				draw.Point{X: downX, Y: link.corridor},
 				draw.Point{X: downX, Y: enterY},
 			)
 		}
-		points = append(points, draw.Point{X: tx, Y: enterY})
+		ptSlab = append(ptSlab, draw.Point{X: tx, Y: enterY})
 		toKind := net.Gates[link.to].Kind
-		points = append(points, tail(toKind, tx, top[link.to], to.w, to.h, link.port, enterY)...)
-		byNet[link.from] = append(byNet[link.from], points)
+		ptSlab = appendTail(ptSlab, toKind, tx, top[link.to], to.w, to.h, link.port, enterY)
+		pts := ptSlab[pStart:len(ptSlab):len(ptSlab)]
+		byNet[link.from] = append(byNet[link.from], pts)
 	}
 	for _, paths := range byNet {
 		if len(paths) == 0 {
 			continue
 		}
-		scene.Dots = append(scene.Dots, draw.Junctions(paths)...)
+		if len(paths) >= 2 {
+			scene.Dots = append(scene.Dots, draw.Junctions(paths)...)
+		}
 		scene.Wires = append(scene.Wires, paths...)
 	}
 
@@ -669,8 +745,9 @@ func ComputeLayout(net *Netlist) *Scene {
 		d := &drafts[index]
 		gate := &net.Gates[index]
 		gx, gy := colX[column(index)], top[index]
-		for port, pn := range d.names {
-			if pn == nil {
+		for port := 0; port < d.namesLen; port++ {
+			pn := d.names[port]
+			if !pn.valid {
 				continue
 			}
 			entry := gy + d.inOff[port]
@@ -683,10 +760,10 @@ func ComputeLayout(net *Netlist) *Scene {
 				Text: pn.text,
 				Role: pn.role,
 			})
-			stub := make([]draw.Point, 0, 4)
-			stub = append(stub, draw.Point{X: right - 2, Y: entry}, draw.Point{X: gx, Y: entry})
-			stub = append(stub, tail(gate.Kind, gx, gy, d.w, d.h, port, entry)...)
-			scene.Wires = append(scene.Wires, stub)
+			pStart := len(ptSlab)
+			ptSlab = append(ptSlab, draw.Point{X: right - 2, Y: entry}, draw.Point{X: gx, Y: entry})
+			ptSlab = appendTail(ptSlab, gate.Kind, gx, gy, d.w, d.h, port, entry)
+			scene.Wires = append(scene.Wires, ptSlab[pStart:len(ptSlab):len(ptSlab)])
 		}
 		exit := gx + exitDX(gate.Kind, d.w)
 		exitY := gy + d.outOff
@@ -695,10 +772,12 @@ func ComputeLayout(net *Netlist) *Scene {
 			if gate.Kind.Invert() {
 				from = exit - bubbleRadius
 			}
-			scene.Wires = append(scene.Wires, []draw.Point{
-				{X: from, Y: exitY},
-				{X: exit + stubLen + 2, Y: exitY},
-			})
+			pStart := len(ptSlab)
+			ptSlab = append(ptSlab,
+				draw.Point{X: from, Y: exitY},
+				draw.Point{X: exit + stubLen + 2, Y: exitY},
+			)
+			scene.Wires = append(scene.Wires, ptSlab[pStart:len(ptSlab):len(ptSlab)])
 			scene.Pills = append(scene.Pills, Pill{
 				X:    exit + stubLen,
 				Y:    exitY,
@@ -765,8 +844,51 @@ func orderTracks(
 	column func(int) int,
 ) {
 	gaps := len(gapTracks)
+	hasMulti := false
+	for _, tracks := range gapTracks {
+		if len(tracks) >= 2 {
+			hasMulti = true
+			break
+		}
+	}
+	if !hasMulti {
+		return
+	}
+	arrCounts := make([]int, gaps)
+	lvCounts := make([]int, gaps)
+	for i := range routed {
+		link := &routed[i]
+		fc, tc := column(link.from), column(link.to)
+		switch link.path {
+		case pathNext:
+			arrCounts[fc]++
+			lvCounts[fc]++
+		case pathThrough:
+			arrCounts[tc-1]++
+			lvCounts[tc-1]++
+		case pathDetour:
+			arrCounts[fc]++
+			lvCounts[fc]++
+			arrCounts[tc-1]++
+			lvCounts[tc-1]++
+		}
+	}
+	totalArr, totalLv := 0, 0
+	for g := 0; g < gaps; g++ {
+		totalArr += arrCounts[g]
+		totalLv += lvCounts[g]
+	}
+	arrSlab := make([]gapTrackEvent, totalArr)
+	lvSlab := make([]gapTrackEvent, totalLv)
 	arriving := make([][]gapTrackEvent, gaps)
 	leaving := make([][]gapTrackEvent, gaps)
+	offA, offL := 0, 0
+	for g := 0; g < gaps; g++ {
+		arriving[g] = arrSlab[offA : offA : offA+arrCounts[g]]
+		offA += arrCounts[g]
+		leaving[g] = lvSlab[offL : offL : offL+lvCounts[g]]
+		offL += lvCounts[g]
+	}
 	for i := range routed {
 		link := &routed[i]
 		fc, tc := column(link.from), column(link.to)
@@ -885,44 +1007,39 @@ func buildDrafts(net *Netlist, writers map[string]int) []draft {
 		gate := &net.Gates[i]
 		w, h := body(gate.Kind)
 		n := max(len(gate.Inputs), 1)
-		inOff := entryOffsets(gate.Kind, h, n)
+		d := &out[i]
+		d.w = w
+		d.h = h
+		d.inLen = fillEntryOffsets(&d.inOff, gate.Kind, h, n)
 		stack := h
-		for _, off := range inOff {
-			if off > stack {
-				stack = off
+		for j := 0; j < d.inLen; j++ {
+			if d.inOff[j] > stack {
+				stack = d.inOff[j]
 			}
 		}
-		var result string
+		d.stack = stack
+		d.outOff = h / 2
 		if len(gate.Outputs) > 0 {
-			result = gate.Outputs[0]
+			d.result = gate.Outputs[0]
 		}
-		_, isConsumed := consumed[result]
-		names := make([]*pinName, len(gate.Inputs))
-		for j, input := range gate.Inputs {
-			names[j] = primaryLabel(input, writers)
-		}
-		out[i] = draft{
-			w:      w,
-			h:      h,
-			stack:  stack,
-			inOff:  inOff,
-			outOff: h / 2,
-			names:  names,
-			result: result,
-			live:   !isConsumed,
+		_, isConsumed := consumed[d.result]
+		d.live = !isConsumed
+		d.namesLen = min(len(gate.Inputs), maxPorts)
+		for j := 0; j < d.namesLen; j++ {
+			d.names[j] = primaryLabel(gate.Inputs[j], writers)
 		}
 	}
 	return out
 }
 
-func primaryLabel(input Operand, writers map[string]int) *pinName {
+func primaryLabel(input Operand, writers map[string]int) pinName {
 	if input.IsConst {
-		return &pinName{text: strconv.FormatInt(input.Const, 10), role: RoleConst}
+		return pinName{text: strconv.FormatInt(input.Const, 10), role: RoleConst, valid: true}
 	}
 	if _, ok := writers[input.Name]; !ok {
-		return &pinName{text: input.Name, role: RoleInput}
+		return pinName{text: input.Name, role: RoleInput, valid: true}
 	}
-	return nil
+	return pinName{}
 }
 
 func buildLinks(net *Netlist, writers map[string]int) []rawLink {

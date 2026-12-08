@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,8 +16,6 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 	"github.com/eaSyMaxSU/TheGreatWave/scheme"
 )
-
-const refOutRoot = `C:\Users\maxsu\.gemini\antigravity-cli\brain\a4d5046f-e9d5-451d-9f62-ddab1d328ee2\scratch\ref_out`
 
 const handshakeSource = `@asm
 @title Bus handshake
@@ -634,31 +634,66 @@ func TestUnicodeWidthsAndLayout(t *testing.T) {
 	assertWellFormedSVG(t, "unicode-extra", s)
 }
 
-func TestParityAgainstReferenceOutputs(t *testing.T) {
-	if _, err := os.Stat(refOutRoot); err != nil {
-		t.Skipf("reference output directory %s not accessible: %v", refOutRoot, err)
+func findRustBinary(root string) string {
+	if env := os.Getenv("TGW_RUST_REF"); env != "" {
+		if _, err := os.Stat(env); err == nil {
+			return env
+		}
+	}
+	name := "tgw"
+	if runtime.GOOS == "windows" {
+		name = "tgw.exe"
+	}
+	cand := filepath.Join(root, "target", "release", name)
+	if _, err := os.Stat(cand); err == nil {
+		return cand
+	}
+	return ""
+}
+
+func TestCheckedInGoldenParity(t *testing.T) {
+	root := repoRoot(t)
+	goldens := []struct {
+		name string
+		tgw  string
+		svg  string
+	}{
+		{"fixtures/asm", filepath.Join(root, "tests", "fixtures", "asm.tgw"), filepath.Join(root, "tests", "fixtures", "asm.svg")},
+		{"examples/asm", filepath.Join(root, "examples", "asm.tgw"), filepath.Join(root, "examples", "asm.svg")},
+	}
+	for _, g := range goldens {
+		t.Run(g.name, func(t *testing.T) {
+			src, err := os.ReadFile(g.tgw)
+			if err != nil {
+				t.Fatalf("read %s: %v", g.tgw, err)
+			}
+			want, err := os.ReadFile(g.svg)
+			if err != nil {
+				t.Fatalf("read %s: %v", g.svg, err)
+			}
+			want = bytes.TrimSuffix(want, []byte("\n"))
+			got := []byte(renderASMMust(t, string(src), 0, &scheme.Light))
+			if !bytes.Equal(got, want) {
+				t.Fatalf("golden SVG mismatch for %s:\n%s", g.name, diffSummary(want, got))
+			}
+		})
+	}
+}
+
+func TestParityAgainstRustReference(t *testing.T) {
+	root := repoRoot(t)
+	rustBin := findRustBinary(root)
+	if rustBin == "" {
+		t.Skip("Rust reference binary not built (set TGW_RUST_REF or run cargo build --release)")
 	}
 
-	root := repoRoot(t)
 	type target struct {
-		name   string
-		tgw    string
-		refDir string
-		stem   string
+		name string
+		tgw  string
 	}
 	targets := []target{
-		{
-			name:   "fixtures/asm",
-			tgw:    filepath.Join(root, "tests", "fixtures", "asm.tgw"),
-			refDir: filepath.Join(refOutRoot, "tests", "fixtures"),
-			stem:   "asm",
-		},
-		{
-			name:   "examples/asm",
-			tgw:    filepath.Join(root, "examples", "asm.tgw"),
-			refDir: filepath.Join(refOutRoot, "examples"),
-			stem:   "asm",
-		},
+		{name: "fixtures/asm", tgw: filepath.Join(root, "tests", "fixtures", "asm.tgw")},
+		{name: "examples/asm", tgw: filepath.Join(root, "examples", "asm.tgw")},
 	}
 
 	asmDir := filepath.Join(root, "tests", "fixtures", "asm")
@@ -672,10 +707,8 @@ func TestParityAgainstReferenceOutputs(t *testing.T) {
 		}
 		stem := strings.TrimSuffix(entry.Name(), ".tgw")
 		targets = append(targets, target{
-			name:   "fixtures/asm/" + stem,
-			tgw:    filepath.Join(asmDir, entry.Name()),
-			refDir: filepath.Join(refOutRoot, "tests", "fixtures", "asm"),
-			stem:   stem,
+			name: "fixtures/asm/" + stem,
+			tgw:  filepath.Join(asmDir, entry.Name()),
 		})
 	}
 
@@ -683,63 +716,139 @@ func TestParityAgainstReferenceOutputs(t *testing.T) {
 		t.Fatalf("expected >= 22 ASM parity targets, got %d", len(targets))
 	}
 
+	tmpDir := t.TempDir()
 	for _, tc := range targets {
 		t.Run(tc.name, func(t *testing.T) {
 			srcBytes, err := os.ReadFile(tc.tgw)
 			if err != nil {
 				t.Fatalf("read %s: %v", tc.tgw, err)
 			}
-			source := string(srcBytes)
-			chart, perr := Parse(source)
+			chart, perr := Parse(string(srcBytes))
 			if perr != nil {
 				t.Fatalf("Parse(%s): %v", tc.tgw, perr)
 			}
 			scene := ComputeLayout(chart)
+
+			runRust := func(args ...string) []byte {
+				outPath := filepath.Join(tmpDir, "out.tmp")
+				allArgs := append(append([]string{}, args...), tc.tgw, "-o", outPath)
+				cmd := exec.Command(rustBin, allArgs...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("rust %v failed: %v\n%s", allArgs, err, out)
+				}
+				b, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatalf("read rust output: %v", err)
+				}
+				return b
+			}
 
 			// 1. Compact SVG (minus CLI trailing '\n').
 			gotSVG, werr := Write(chart, scene, nil, 0, &scheme.Light)
 			if werr != nil {
 				t.Fatalf("Write(indent=0): %v", werr)
 			}
-			wantSVGPath := filepath.Join(tc.refDir, tc.stem+".svg")
-			wantSVG, err := os.ReadFile(wantSVGPath)
-			if err != nil {
-				t.Fatalf("read %s: %v", wantSVGPath, err)
-			}
-			wantSVGTrimmed := bytes.TrimSuffix(wantSVG, []byte("\n"))
-			if !bytes.Equal(gotSVG, wantSVGTrimmed) {
-				t.Fatalf("SVG mismatch for %s:\n%s", tc.name, diffSummary(wantSVGTrimmed, gotSVG))
+			wantSVG := bytes.TrimSuffix(runRust(), []byte("\n"))
+			if !bytes.Equal(gotSVG, wantSVG) {
+				t.Fatalf("SVG mismatch for %s:\n%s", tc.name, diffSummary(wantSVG, gotSVG))
 			}
 
-			// 2. Indented SVG (indent=2). Compare with trailing '\n' stripped from both
-			// or directly since both Prettify and CLI terminate end with '\n'.
+			// 2. Indented SVG (indent=2).
 			gotIndent2, werr := Write(chart, scene, nil, 2, &scheme.Light)
 			if werr != nil {
 				t.Fatalf("Write(indent=2): %v", werr)
 			}
-			wantIndent2Path := filepath.Join(tc.refDir, tc.stem+".indent2.svg")
-			wantIndent2, err := os.ReadFile(wantIndent2Path)
-			if err != nil {
-				t.Fatalf("read %s: %v", wantIndent2Path, err)
-			}
-			if !bytes.Equal(bytes.TrimSuffix(gotIndent2, []byte("\n")), bytes.TrimSuffix(wantIndent2, []byte("\n"))) {
-				t.Fatalf("indent2 SVG mismatch for %s:\n%s", tc.name, diffSummary(wantIndent2, gotIndent2))
-			}
+			wantIndent2 := runRust("--indent", "2")
 			if !bytes.Equal(gotIndent2, wantIndent2) {
-				t.Fatalf("indent2 SVG trailing newline mismatch for %s", tc.name)
+				t.Fatalf("indent2 SVG mismatch for %s:\n%s", tc.name, diffSummary(wantIndent2, gotIndent2))
 			}
 
 			// 3. Canonical .tgw conversion.
 			gotConvert := []byte(Format(chart))
-			wantConvertPath := filepath.Join(tc.refDir, tc.stem+".convert.tgw")
-			wantConvert, err := os.ReadFile(wantConvertPath)
-			if err != nil {
-				t.Fatalf("read %s: %v", wantConvertPath, err)
-			}
+			wantConvert := runRust("--convert")
 			if !bytes.Equal(gotConvert, wantConvert) {
 				t.Fatalf("convert.tgw mismatch for %s:\ngot:\n%s\nwant:\n%s", tc.name, gotConvert, wantConvert)
 			}
 		})
+	}
+}
+
+func TestNilSafetyAndRetainedZeroAllocs(t *testing.T) {
+	if Format(nil) != "" {
+		t.Fatalf("Format(nil) != empty")
+	}
+	if s := ComputeLayout(nil); s == nil || s.Width <= 0 || s.Height <= 0 {
+		t.Fatalf("ComputeLayout(nil) = %+v", s)
+	}
+	if out, err := Write(nil, nil, nil, 0, nil); err != nil || !bytes.HasPrefix(out, []byte("<svg ")) {
+		t.Fatalf("Write(nil, nil) failed: err=%v", err)
+	}
+
+	chart, err := Parse(handshakeSource)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	scene := ComputeLayout(chart)
+	// Small preallocated buffer must grow cleanly in one shot without corrupting output.
+	smallOut, werr := Write(chart, scene, make([]byte, 0, 64), 0, &scheme.Light)
+	if werr != nil {
+		t.Fatalf("Write small buf: %v", werr)
+	}
+	wantOut, _ := Write(chart, scene, nil, 0, &scheme.Light)
+	if !bytes.Equal(smallOut, wantOut) {
+		t.Fatalf("small-buffer output differs")
+	}
+
+	// Retained warm-buffer Write must do 0 allocations.
+	buf := make([]byte, 0, cap(smallOut))
+	allocs := testing.AllocsPerRun(20, func() {
+		var e *errs.Error
+		buf, e = Write(chart, scene, buf[:0], 0, &scheme.Light)
+		if e != nil {
+			t.Fatal(e)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("retained Write allocated %.1f times, want 0", allocs)
+	}
+}
+
+func TestASMComplexRoutingAndErrorFormatting(t *testing.T) {
+	// Complex multi-state routing with mixed forward/backward/self-loop/cond branches.
+	src := `@asm
+a:
+  ? c1
+    0 ? c2
+      0 b
+      1 c
+    1 ? c3
+      0 (o1) d
+      1 (o2) a
+b:
+  ? c4
+    0 d
+    1 a
+c:
+  ? c5
+    0 a
+    1 b
+d:
+  ? c6
+    0 b
+    1 c
+`
+	first := renderASMMust(t, src, 0, &scheme.Light)
+	for i := 0; i < 20; i++ {
+		if got := renderASMMust(t, src, 0, &scheme.Light); got != first {
+			t.Fatalf("non-deterministic ASM routing on iteration %d", i)
+		}
+	}
+	// Raw quote formatting in duplicate/unknown state errors (no Go %q escaping).
+	if _, err := Parse("@asm\n\"a\\\"b\":\n  > \"a\\\"b\"\n\"a\\\"b\":\n"); err == nil || err.Message != `duplicate state "a"b"` {
+		t.Fatalf("unexpected duplicate state error: %v", err)
+	}
+	if _, err := Parse("@asm\na:\n  > \"x\\\"y\"\n"); err == nil || err.Message != `unknown state "x"y"; states are a` {
+		t.Fatalf("unexpected unknown state error: %v", err)
 	}
 }
 

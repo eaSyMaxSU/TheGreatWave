@@ -17,6 +17,12 @@ func Write(schedule *Schedule, scene *Scene, out []byte, indent uint8, s *scheme
 	if s == nil {
 		s = &scheme.Light
 	}
+	if schedule == nil {
+		schedule = &Schedule{}
+	}
+	if scene == nil {
+		scene = ComputeLayout(schedule)
+	}
 	cycles := schedule.CycleCount
 	ops := len(schedule.Ops)
 	cycleWord := "cycles"
@@ -36,10 +42,14 @@ func Write(schedule *Schedule, scene *Scene, out []byte, indent uint8, s *scheme
 	descBuf = append(descBuf, ' ')
 	descBuf = append(descBuf, opWord...)
 
-	need := 1024 + len(scene.Bands)*640 + len(scene.Units)*900 + len(scene.Wires)*200 + len(scene.Registers)*180
+	need := 1024 + int64(len(scene.Bands))*720 + int64(len(scene.Units))*960 + int64(len(scene.Wires))*220 + int64(len(scene.Registers))*180
 	out = out[:0]
-	if cap(out) == 0 {
-		out = make([]byte, 0, need)
+	if need > int64(cap(out)) {
+		const maxCap = int64(int(^uint(0) >> 1))
+		if need > maxCap {
+			need = maxCap
+		}
+		out = make([]byte, 0, int(need))
 	}
 
 	title := "HLS schedule"
@@ -116,9 +126,8 @@ func paint(scene *Scene, out []byte, s *scheme.Scheme) []byte {
 	}
 
 	var numArr [32]byte
-	numBuf := numArr[:0]
 	for _, band := range scene.Bands {
-		out = cycleBadge(out, band.Cycle, band.Row, s, &numBuf)
+		out = cycleBadge(out, band.Cycle, band.Row, s)
 		for index, kind := range usageKinds {
 			count := band.Counts[index]
 			x := scene.UsageX + int64(index)*(scene.CellW+4)
@@ -126,7 +135,7 @@ func paint(scene *Scene, out []byte, s *scheme.Scheme) []byte {
 			if kind == KindAdd && hasSub {
 				glyph = "±"
 			}
-			numBuf = append(numBuf[:0], glyph...)
+			numBuf := append(numArr[:0], glyph...)
 			numBuf = svgw.AppendU64(numBuf, uint64(count))
 			label := string(numBuf)
 			center := x + scene.CellW/2
@@ -154,7 +163,7 @@ func paint(scene *Scene, out []byte, s *scheme.Scheme) []byte {
 		out = draw.Circle(out, dot.X, dot.Y, 3, inkColor(dot.Kind, s))
 	}
 	for i := range scene.Units {
-		out = card(out, &scene.Units[i], s, &numBuf)
+		out = card(out, &scene.Units[i], s)
 	}
 	for _, wire := range scene.Wires {
 		out = draw.ArrowDown(out, wire.Tip.X, wire.Tip.Y, inkColor(wire.Kind, s))
@@ -174,13 +183,14 @@ func paint(scene *Scene, out []byte, s *scheme.Scheme) []byte {
 	return out
 }
 
-func cycleBadge(out []byte, cycle uint32, row int64, s *scheme.Scheme, buf *[]byte) []byte {
+func cycleBadge(out []byte, cycle uint32, row int64, s *scheme.Scheme) []byte {
 	out = draw.Framed(out, 6, row-11, 32, 22, 11, s.Rule, s.Paper)
-	*buf = svgw.AppendU64((*buf)[:0], uint64(cycle))
-	return small(out, 22, row+4, 650, s.Muted, string(*buf))
+	var numArr [24]byte
+	buf := svgw.AppendU64(numArr[:0], uint64(cycle))
+	return small(out, 22, row+4, 650, s.Muted, string(buf))
 }
 
-func card(out []byte, unit *Unit, s *scheme.Scheme, buf *[]byte) []byte {
+func card(out []byte, unit *Unit, s *scheme.Scheme) []byte {
 	ink, fill := inkColor(unit.Kind, s), fillColor(unit.Kind, s)
 	out = draw.Shadow(out, unit.X, unit.Y, unit.W, unit.H, 8, s)
 	out = draw.Framed(out, unit.X, unit.Y, unit.W, unit.H, 8, ink, fill)
@@ -234,8 +244,9 @@ func card(out []byte, unit *Unit, s *scheme.Scheme, buf *[]byte) []byte {
 	}, unit.Result)
 
 	if unit.Latency > 1 {
-		*buf = svgw.AppendU64((*buf)[:0], uint64(unit.Latency))
-		*buf = append(*buf, " cycles"...)
+		var numArr [32]byte
+		buf := svgw.AppendU64(numArr[:0], uint64(unit.Latency))
+		buf = append(buf, " cycles"...)
 		out = draw.Text(out, draw.TextStyle{
 			X:      unit.X + unit.W - 12,
 			Y:      unit.Y + unit.H - 12,
@@ -243,7 +254,7 @@ func card(out []byte, unit *Unit, s *scheme.Scheme, buf *[]byte) []byte {
 			Size:   10,
 			Weight: 600,
 			Fill:   ink,
-		}, string(*buf))
+		}, string(buf))
 	}
 	return out
 }

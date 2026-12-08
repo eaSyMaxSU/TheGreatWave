@@ -88,14 +88,6 @@ type Scene struct {
 	Height    int64
 }
 
-type piece struct {
-	nodes  []Node
-	segs   []Seg
-	exits  []port
-	digits []Digit
-	attach draw.Point
-}
-
 type port struct {
 	x      int64
 	y      int64
@@ -122,11 +114,20 @@ func ComputeLayout(chart *Chart) *Scene {
 		names[state.Name] = index
 	}
 	blocks := make([]block, len(chart.States))
-	for i, state := range chart.States {
-		blocks[i] = layoutBlock(state, names)
+	totalLines := 0
+	for i := range chart.States {
+		totalLines += 1 + len(chart.States[i].Outputs) + 4
+	}
+	lineSlab := make([]string, 0, totalLines)
+	for i := range chart.States {
+		blocks[i], lineSlab = layoutBlock(&chart.States[i], names, lineSlab)
 	}
 
 	y := int64(24)
+	totalNodes := 0
+	totalBlockSegs := 0
+	totalDigits := 0
+	totalExits := 0
 	for index := range blocks {
 		b := &blocks[index]
 		bottom := blockBottom(b)
@@ -140,9 +141,13 @@ func ComputeLayout(chart *Chart) *Scene {
 			}
 		}
 		y = b.bottom + max(blockGap, clear+max(rows-1, 0)*rowStep+10+approach)
+		totalNodes += len(b.nodes)
+		totalBlockSegs += len(b.segs)
+		totalDigits += len(b.digits)
+		totalExits += len(b.exits)
 	}
 
-	var segs []Seg
+	segs := make([]Seg, 0, 1+totalExits*6+totalBlockSegs)
 	if len(blocks) > 0 {
 		segs = append(segs, Seg{
 			X0:    0,
@@ -154,9 +159,10 @@ func ComputeLayout(chart *Chart) *Scene {
 	}
 	route(blocks, &segs)
 
-	var nodes []Node
-	var digits []Digit
-	for _, b := range blocks {
+	nodes := make([]Node, 0, totalNodes)
+	digits := make([]Digit, 0, totalDigits)
+	for i := range blocks {
+		b := &blocks[i]
 		nodes = append(nodes, b.nodes...)
 		segs = append(segs, b.segs...)
 		digits = append(digits, b.digits...)
@@ -261,22 +267,29 @@ func placeCaption(chart *Chart, nodes []Node, segs []Seg, digits []Digit) *Scene
 
 // BuildPolylines joins touching segments into wires, ending a wire where an arrow lands.
 func BuildPolylines(segs []Seg) []Polyline {
+	if len(segs) == 0 {
+		return nil
+	}
 	paths := make([]Polyline, 0, len(segs)/2+1)
+	ptsSlab := make([]draw.Point, 0, len(segs)*2)
 	for _, seg := range segs {
 		from := draw.Point{X: seg.X0, Y: seg.Y0}
 		to := draw.Point{X: seg.X1, Y: seg.Y1}
 		if len(paths) > 0 {
 			last := &paths[len(paths)-1]
 			if !last.Arrow && last.Points[len(last.Points)-1] == from {
-				last.Points = append(last.Points, to)
+				ptsSlab = append(ptsSlab, to)
+				last.Points = ptsSlab[len(ptsSlab)-len(last.Points)-1 : len(ptsSlab) : len(ptsSlab)]
 				if seg.Arrow {
 					last.Arrow = true
 				}
 				continue
 			}
 		}
+		start := len(ptsSlab)
+		ptsSlab = append(ptsSlab, from, to)
 		paths = append(paths, Polyline{
-			Points: []draw.Point{from, to},
+			Points: ptsSlab[start : start+2 : start+2],
 			Arrow:  seg.Arrow,
 		})
 	}
@@ -288,7 +301,7 @@ func buildDots(paths []Polyline) []draw.Point {
 		tip draw.Point
 		idx int
 	}
-	var byTip []tipEntry
+	byTip := make([]tipEntry, 0, len(paths))
 	for idx, p := range paths {
 		if p.Arrow {
 			byTip = append(byTip, tipEntry{
@@ -310,6 +323,7 @@ func buildDots(paths []Polyline) []draw.Point {
 		return cmp.Compare(a.idx, b.idx)
 	})
 	var dots []draw.Point
+	var group [][]draw.Point
 	i := 0
 	for i < len(byTip) {
 		tip := byTip[i].tip
@@ -317,103 +331,109 @@ func buildDots(paths []Polyline) []draw.Point {
 		for j < len(byTip) && byTip[j].tip == tip {
 			j++
 		}
-		group := make([][]draw.Point, j-i)
-		for k := i; k < j; k++ {
-			group[k-i] = paths[byTip[k].idx].Points
+		if j-i >= 2 {
+			group = group[:0]
+			for k := i; k < j; k++ {
+				group = append(group, paths[byTip[k].idx].Points)
+			}
+			dots = append(dots, draw.Junctions(group)...)
 		}
-		dots = append(dots, draw.Junctions(group)...)
 		i = j
 	}
 	return dots
 }
 
-func layoutBlock(state State, names map[string]int) block {
-	var lines []string
-	lines = pushVisual(lines, state.Name)
-	head := len(lines)
+func layoutBlock(state *State, names map[string]int, lineSlab []string) (block, []string) {
+	lineStart := len(lineSlab)
+	lineSlab = appendVisual(lineSlab, state.Name)
+	head := len(lineSlab) - lineStart
 	for _, out := range state.Outputs {
-		lines = pushVisual(lines, out.Text)
+		lineSlab = appendVisual(lineSlab, out.Text)
 	}
+	lines := lineSlab[lineStart:len(lineSlab):len(lineSlab)]
 	w, h := stateSize(lines, head)
-	p := piece{
-		nodes: []Node{{
-			Kind:  KindState,
-			X:     -w / 2,
-			Y:     0,
-			W:     w,
-			H:     h,
-			Lines: lines,
-			Head:  head,
-		}},
-		attach: draw.Point{X: 0, Y: 0},
+	b := block{
+		nodes: make([]Node, 1, 4),
+	}
+	b.nodes[0] = Node{
+		Kind:  KindState,
+		X:     -w / 2,
+		Y:     0,
+		W:     w,
+		H:     h,
+		Lines: lines,
+		Head:  head,
 	}
 	switch state.Exit.Kind {
 	case ExitNone:
 	case ExitLink:
-		p.exits = append(p.exits, port{
+		b.exits = append(b.exits, port{
 			x:      0,
 			y:      h,
 			target: names[state.Exit.Link.Target],
 			spine:  true,
 		})
 	case ExitDecision:
-		child := layoutDecision(state.Exit.Decision, true, names)
-		child.translate(0, h+gap)
-		p.segs = connectSegs(p.segs, draw.Point{X: 0, Y: h}, draw.Point{X: 0, Y: h + gap})
-		p.absorb(child)
+		b.segs = connectSegs(b.segs, draw.Point{X: 0, Y: h}, draw.Point{X: 0, Y: h + gap})
+		nodeStart, segStart, exitStart, digitStart := len(b.nodes), len(b.segs), len(b.exits), len(b.digits)
+		lineSlab = layoutDecisionInto(&b, state.Exit.Decision, true, names, lineSlab)
+		translateSlice(&b, nodeStart, segStart, exitStart, digitStart, 0, h+gap)
 	}
-	return block{
-		nodes:  p.nodes,
-		segs:   p.segs,
-		digits: p.digits,
-		exits:  p.exits,
-	}
+	return b, lineSlab
 }
 
-func layoutDecision(decision *Decision, spine bool, names map[string]int) piece {
-	lines := visual(decision.Condition)
+func layoutDecisionInto(b *block, decision *Decision, spine bool, names map[string]int, lineSlab []string) []string {
+	lineStart := len(lineSlab)
+	lineSlab = appendVisual(lineSlab, decision.Condition)
+	lines := lineSlab[lineStart:len(lineSlab):len(lineSlab)]
 	dw, dh := diamondSize(lines)
-	p := piece{
-		nodes: []Node{{
-			Kind:  KindDiamond,
-			X:     -dw / 2,
-			Y:     0,
-			W:     dw,
-			H:     dh,
-			Lines: lines,
-		}},
-		digits: []Digit{
-			{Text: "0", X: -7, Y: dh + 13, End: true},
-			{Text: "1", X: dw/2 + 5, Y: dh/2 - 7, End: false},
-		},
-	}
-	zero := layoutBranch(decision.Zero, false, spine, names)
-	zero.translate(0, dh)
-	p.segs = connectSegs(p.segs, draw.Point{X: 0, Y: dh}, zero.attach)
+	b.nodes = append(b.nodes, Node{
+		Kind:  KindDiamond,
+		X:     -dw / 2,
+		Y:     0,
+		W:     dw,
+		H:     dh,
+		Lines: lines,
+	})
+	b.digits = append(b.digits,
+		Digit{Text: "0", X: -7, Y: dh + 13, End: true},
+		Digit{Text: "1", X: dw/2 + 5, Y: dh/2 - 7, End: false},
+	)
+
+	zNodeStart, zSegStart, zExitStart, zDigitStart := len(b.nodes), len(b.segs), len(b.exits), len(b.digits)
+	var zAttach draw.Point
+	zAttach, lineSlab = layoutBranchInto(b, decision.Zero, false, spine, names, lineSlab)
+	translateSlice(b, zNodeStart, zSegStart, zExitStart, zDigitStart, 0, dh)
+	zAttach.Y += dh
+	b.segs = insertConnectSegs(b.segs, zSegStart, draw.Point{X: 0, Y: dh}, zAttach)
 	zeroRight := dw / 2
-	if maxX, ok := nodeMaxX(zero.nodes); ok {
+	if maxX, ok := nodeMaxX(b.nodes[zNodeStart:]); ok {
 		zeroRight = maxX
 	}
-	p.absorb(zero)
 
 	tip := draw.Point{X: dw / 2, Y: dh / 2}
-	one := layoutBranch(decision.One, true, false, names)
-	one.translate(tip.X, tip.Y)
-	if left, ok := nodeMinX(one.nodes); ok {
+	oNodeStart, oSegStart, oExitStart, oDigitStart := len(b.nodes), len(b.segs), len(b.exits), len(b.digits)
+	var oAttach draw.Point
+	oAttach, lineSlab = layoutBranchInto(b, decision.One, true, false, names, lineSlab)
+	dx, dy := tip.X, tip.Y
+	if left, ok := nodeMinX(b.nodes[oNodeStart:]); ok {
 		limit := max(zeroRight, dw/2)
-		if g := limit + hGap - left; g > 0 {
-			one.translate(g, 0)
+		if g := limit + hGap - (left + dx); g > 0 {
+			dx += g
 		}
 	}
-	p.segs = connectSegs(p.segs, tip, one.attach)
-	p.absorb(one)
-	return p
+	translateSlice(b, oNodeStart, oSegStart, oExitStart, oDigitStart, dx, dy)
+	oAttach.X += dx
+	oAttach.Y += dy
+	b.segs = insertConnectSegs(b.segs, oSegStart, tip, oAttach)
+	return lineSlab
 }
 
-func layoutBranch(branch Branch, right bool, spine bool, names map[string]int) piece {
-	var p piece
+func layoutBranchInto(b *block, branch Branch, right bool, spine bool, names map[string]int, lineSlab []string) (draw.Point, []string) {
 	if branch.HasCond {
-		lines := visual(branch.Cond)
+		lineStart := len(lineSlab)
+		lineSlab = appendVisual(lineSlab, branch.Cond)
+		lines := lineSlab[lineStart:len(lineSlab):len(lineSlab)]
 		bw, bh := boxSize(lines)
 		var x, y int64
 		var attach, cont draw.Point
@@ -428,7 +448,7 @@ func layoutBranch(branch Branch, right bool, spine bool, names map[string]int) p
 			attach = draw.Point{X: 0, Y: gap}
 			cont = draw.Point{X: 0, Y: gap + bh}
 		}
-		p.nodes = append(p.nodes, Node{
+		b.nodes = append(b.nodes, Node{
 			Kind:  KindCond,
 			X:     x,
 			Y:     y,
@@ -436,53 +456,84 @@ func layoutBranch(branch Branch, right bool, spine bool, names map[string]int) p
 			H:     bh,
 			Lines: lines,
 		})
-		p.attach = attach
-		attachNext(&p, cont, branch.Next, spine && !right, names)
-		return p
+		lineSlab = attachNextInto(b, cont, branch.Next, spine && !right, names, lineSlab)
+		return attach, lineSlab
 	}
 	switch branch.Next.Kind {
 	case NextLink:
-		p.attach = draw.Point{X: 0, Y: 0}
-		p.exits = append(p.exits, port{
+		b.exits = append(b.exits, port{
 			x:      0,
 			y:      0,
 			target: names[branch.Next.Link.Target],
 			spine:  spine,
 		})
+		return draw.Point{X: 0, Y: 0}, lineSlab
 	case NextDecision:
-		child := layoutDecision(branch.Next.Decision, spine && !right, names)
+		nodeStart, segStart, exitStart, digitStart := len(b.nodes), len(b.segs), len(b.exits), len(b.digits)
+		lineSlab = layoutDecisionInto(b, branch.Next.Decision, spine && !right, names, lineSlab)
 		if right {
 			var minX int64
-			if m, ok := nodeMinX(child.nodes); ok {
+			if m, ok := nodeMinX(b.nodes[nodeStart:]); ok {
 				minX = m
 			}
 			dx := hGap - minX
-			child.translate(dx, gap)
-			p.attach = draw.Point{X: dx, Y: gap}
-		} else {
-			child.translate(0, gap)
-			p.attach = draw.Point{X: 0, Y: gap}
+			translateSlice(b, nodeStart, segStart, exitStart, digitStart, dx, gap)
+			return draw.Point{X: dx, Y: gap}, lineSlab
 		}
-		p.absorb(child)
+		translateSlice(b, nodeStart, segStart, exitStart, digitStart, 0, gap)
+		return draw.Point{X: 0, Y: gap}, lineSlab
 	}
-	return p
+	return draw.Point{}, lineSlab
 }
 
-func attachNext(p *piece, cont draw.Point, next Next, spine bool, names map[string]int) {
+func attachNextInto(b *block, cont draw.Point, next Next, spine bool, names map[string]int, lineSlab []string) []string {
 	switch next.Kind {
 	case NextLink:
-		p.exits = append(p.exits, port{
+		b.exits = append(b.exits, port{
 			x:      cont.X,
 			y:      cont.Y,
 			target: names[next.Link.Target],
 			spine:  spine,
 		})
 	case NextDecision:
-		child := layoutDecision(next.Decision, spine, names)
-		child.translate(cont.X, cont.Y+gap)
-		p.segs = connectSegs(p.segs, cont, draw.Point{X: cont.X, Y: cont.Y + gap})
-		p.absorb(child)
+		b.segs = connectSegs(b.segs, cont, draw.Point{X: cont.X, Y: cont.Y + gap})
+		nodeStart, segStart, exitStart, digitStart := len(b.nodes), len(b.segs), len(b.exits), len(b.digits)
+		lineSlab = layoutDecisionInto(b, next.Decision, spine, names, lineSlab)
+		translateSlice(b, nodeStart, segStart, exitStart, digitStart, cont.X, cont.Y+gap)
 	}
+	return lineSlab
+}
+
+func translateSlice(b *block, nodeStart, segStart, exitStart, digitStart int, dx, dy int64) {
+	if dx == 0 && dy == 0 {
+		return
+	}
+	translateNodes(b.nodes[nodeStart:], dx, dy)
+	translateSegs(b.segs[segStart:], dx, dy)
+	translateDigits(b.digits[digitStart:], dx, dy)
+	for i := exitStart; i < len(b.exits); i++ {
+		b.exits[i].x += dx
+		b.exits[i].y += dy
+	}
+}
+
+func insertConnectSegs(segs []Seg, pos int, from, to draw.Point) []Seg {
+	if from == to {
+		return segs
+	}
+	if from.X == to.X || from.Y == to.Y {
+		seg := Seg{X0: from.X, Y0: from.Y, X1: to.X, Y1: to.Y}
+		segs = append(segs, Seg{})
+		copy(segs[pos+1:], segs[pos:])
+		segs[pos] = seg
+		return segs
+	}
+	mid := draw.Point{X: to.X, Y: from.Y}
+	segs = append(segs, Seg{}, Seg{})
+	copy(segs[pos+2:], segs[pos:])
+	segs[pos] = Seg{X0: from.X, Y0: from.Y, X1: mid.X, Y1: mid.Y}
+	segs[pos+1] = Seg{X0: mid.X, Y0: mid.Y, X1: to.X, Y1: to.Y}
+	return segs
 }
 
 type wire struct {
@@ -510,10 +561,17 @@ func straight(exit port, index int) bool {
 }
 
 func route(blocks []block, segs *[]Seg) {
+	type targetEntry struct {
+		target int
+		x      int64
+	}
 	var wires []wire
+	var leaving []port
+	var targets []targetEntry
+	var group []port
 	for index := range blocks {
 		b := &blocks[index]
-		var leaving []port
+		leaving = leaving[:0]
 		for _, exit := range b.exits {
 			if straight(exit, index) {
 				*segs = append(*segs, Seg{
@@ -527,11 +585,7 @@ func route(blocks []block, segs *[]Seg) {
 				leaving = append(leaving, exit)
 			}
 		}
-		type targetEntry struct {
-			target int
-			x      int64
-		}
-		var targets []targetEntry
+		targets = targets[:0]
 		for _, exit := range leaving {
 			found := false
 			for i := range targets {
@@ -564,7 +618,7 @@ func route(blocks []block, segs *[]Seg) {
 		lastColumn := int64(math.MinInt64)
 		for row, te := range targets {
 			target := te.target
-			var group []port
+			group = group[:0]
 			hasCol := false
 			var maxCol int64
 			for _, exit := range leaving {
@@ -603,8 +657,15 @@ func route(blocks []block, segs *[]Seg) {
 			}
 		}
 	}
-	assignLanes(wires, true)
-	assignLanes(wires, false)
+	if len(wires) == 0 {
+		return
+	}
+	var orderBuf []int
+	var laneEndBuf []int64
+	// Forward (dst > src) and backward (dst <= src) wire groups are disjoint.
+	takenBuf := make(map[wireGroup]int, len(wires))
+	orderBuf, laneEndBuf = assignLanes(wires, true, orderBuf, laneEndBuf, takenBuf)
+	assignLanes(wires, false, orderBuf, laneEndBuf, takenBuf)
 	minX, _, maxX, _ := blockBounds(blocks, *segs)
 	for _, w := range wires {
 		var channel int64
@@ -618,16 +679,17 @@ func route(blocks []block, segs *[]Seg) {
 			drop = w.via
 		}
 		if w.next {
-			*segs = pushPolyline(*segs, []draw.Point{
+			pts := [5]draw.Point{
 				w.from,
 				{X: drop, Y: w.from.Y},
 				{X: drop, Y: w.approach},
 				{X: w.entry.X, Y: w.approach},
 				w.entry,
-			})
+			}
+			*segs = pushPolyline(*segs, pts[:])
 			continue
 		}
-		*segs = pushPolyline(*segs, []draw.Point{
+		pts := [7]draw.Point{
 			w.from,
 			{X: drop, Y: w.from.Y},
 			{X: drop, Y: w.yClear},
@@ -635,7 +697,8 @@ func route(blocks []block, segs *[]Seg) {
 			{X: channel, Y: w.approach},
 			{X: w.entry.X, Y: w.approach},
 			w.entry,
-		})
+		}
+		*segs = pushPolyline(*segs, pts[:])
 	}
 }
 
@@ -658,18 +721,20 @@ func clearRun(nodes []Node, exit port, x int64) bool {
 	return true
 }
 
-func assignLanes(wires []wire, forward bool) {
-	var order []int
+func assignLanes(wires []wire, forward bool, order []int, laneEnd []int64, taken map[wireGroup]int) ([]int, []int64) {
+	order = order[:0]
 	for i := range wires {
 		if wires[i].forward == forward && !wires[i].next {
 			order = append(order, i)
 		}
 	}
+	if len(order) == 0 {
+		return order, laneEnd
+	}
 	slices.SortStableFunc(order, func(a, b int) int {
 		return cmp.Compare(wires[a].yLo, wires[b].yLo)
 	})
-	var laneEnd []int64
-	taken := make(map[wireGroup]int)
+	laneEnd = laneEnd[:0]
 	for _, index := range order {
 		if lane, ok := taken[wires[index].group]; ok {
 			wires[index].lane = lane
@@ -692,6 +757,7 @@ func assignLanes(wires []wire, forward bool) {
 		wires[index].lane = chosen
 		taken[wires[index].group] = chosen
 	}
+	return order, laneEnd
 }
 
 func blockBounds(blocks []block, segs []Seg) (int64, int64, int64, int64) {
@@ -725,7 +791,8 @@ func blockBounds(blocks []block, segs []Seg) (int64, int64, int64, int64) {
 }
 
 func pushPolyline(segs []Seg, points []draw.Point) []Seg {
-	compact := make([]draw.Point, 0, len(points))
+	var compactArr [8]draw.Point
+	compact := compactArr[:0]
 	for _, pt := range points {
 		if len(compact) == 0 || compact[len(compact)-1] != pt {
 			compact = append(compact, pt)
@@ -754,28 +821,6 @@ func connectSegs(segs []Seg, from, to draw.Point) []Seg {
 	mid := draw.Point{X: to.X, Y: from.Y}
 	segs = append(segs, Seg{X0: from.X, Y0: from.Y, X1: mid.X, Y1: mid.Y})
 	return append(segs, Seg{X0: mid.X, Y0: mid.Y, X1: to.X, Y1: to.Y})
-}
-
-func (p *piece) translate(dx, dy int64) {
-	if dx == 0 && dy == 0 {
-		return
-	}
-	p.attach.X += dx
-	p.attach.Y += dy
-	translateNodes(p.nodes, dx, dy)
-	translateSegs(p.segs, dx, dy)
-	translateDigits(p.digits, dx, dy)
-	for i := range p.exits {
-		p.exits[i].x += dx
-		p.exits[i].y += dy
-	}
-}
-
-func (p *piece) absorb(other piece) {
-	p.nodes = append(p.nodes, other.nodes...)
-	p.segs = append(p.segs, other.segs...)
-	p.exits = append(p.exits, other.exits...)
-	p.digits = append(p.digits, other.digits...)
 }
 
 func translateBlock(b *block, dx, dy int64) {
@@ -921,18 +966,31 @@ func diamondSize(lines []string) (int64, int64) {
 	return w, h
 }
 
-func visual(txt string) []string {
-	return strings.Split(txt, "\n")
-}
-
-func pushVisual(lines []string, txt string) []string {
-	return append(lines, strings.Split(txt, "\n")...)
+func appendVisual(lines []string, txt string) []string {
+	for {
+		idx := strings.IndexByte(txt, '\n')
+		if idx < 0 {
+			return append(lines, txt)
+		}
+		lines = append(lines, txt[:idx])
+		txt = txt[idx+1:]
+	}
 }
 
 func phraseWidth(txt string, size float64) int64 {
 	var m int64
-	for _, line := range strings.Split(txt, "\n") {
+	for {
+		idx := strings.IndexByte(txt, '\n')
+		var line string
+		if idx < 0 {
+			line = txt
+		} else {
+			line = txt[:idx]
+		}
 		m = max(m, int64(math.Ceil(width.TextWidth(line, size))))
+		if idx < 0 {
+			return m
+		}
+		txt = txt[idx+1:]
 	}
-	return m
 }

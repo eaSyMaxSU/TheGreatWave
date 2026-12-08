@@ -32,6 +32,8 @@ const (
 	ExprX int64 = 36
 	Space int64 = 6
 	Arrow int64 = 13
+
+	padTopBoxMid = padTop + BoxH/2
 )
 
 // Scene holds the laid-out geometry for an HLS schedule.
@@ -126,6 +128,11 @@ type netTrack struct {
 	y   int64
 }
 
+type measuredExpr struct {
+	text string
+	w    int64
+}
+
 // Symbol returns the Unicode display glyph for an operator kind.
 func Symbol(kind Kind) string {
 	switch kind {
@@ -145,6 +152,9 @@ func Symbol(kind Kind) string {
 // ComputeLayout computes integer-grid coordinates for all bands, cards, wires,
 // registers, junction dots, and output tags in schedule.
 func ComputeLayout(s *Schedule) *Scene {
+	if s == nil {
+		s = &Schedule{}
+	}
 	var head int64
 	if s.HasTitle {
 		head = 36
@@ -156,10 +166,6 @@ func ComputeLayout(s *Schedule) *Scene {
 	cycles := int(s.CycleCount)
 	ops := s.Ops
 
-	type measuredExpr struct {
-		text string
-		w    int64
-	}
 	exprs := make([]measuredExpr, len(ops))
 	for i := range ops {
 		text := expression(&ops[i])
@@ -169,56 +175,62 @@ func ComputeLayout(s *Schedule) *Scene {
 		}
 	}
 
-	cols, colOf := placeColumns(ops, func(i int) int64 { return exprs[i].w })
+	cols, colOf := placeColumns(ops, exprs)
 	links := buildLinks(ops)
 	used := make([]bool, len(ops))
+	longCount := 0
 	for _, lk := range links {
 		used[lk.from] = true
+		if lk.long {
+			longCount++
+		}
 	}
 
 	// Lanes: a value that skips a cycle drops through the gap beside its reader.
 	gaps := len(cols) + 1
-	gapLanes := make([][][]cycleSpan, gaps)
-	var order []int
-	for i, lk := range links {
-		if lk.long {
-			order = append(order, i)
-		}
-	}
-	slices.SortStableFunc(order, func(a, b int) int {
-		la, lb := links[a], links[b]
-		if la.end != lb.end {
-			if la.end < lb.end {
-				return -1
-			}
-			return 1
-		}
-		ca, cb := ops[la.to].Cycle, ops[lb.to].Cycle
-		if ca != cb {
-			if ca < cb {
-				return -1
-			}
-			return 1
-		}
-		return 0
-	})
-	for _, index := range order {
-		lk := links[index]
-		fromCol, toCol := colOf[lk.from], colOf[lk.to]
-		var gap int
-		if fromCol < toCol || (fromCol == toCol && !lk.right) {
-			gap = toCol
-		} else {
-			gap = toCol + 1
-		}
-		sp := cycleSpan{start: lk.end, end: ops[lk.to].Cycle - 1}
-		lane := firstFree(&gapLanes[gap], sp)
-		links[index].gap = gap
-		links[index].lane = lane
-	}
 	laneCount := make([]int64, gaps)
-	for g := 0; g < gaps; g++ {
-		laneCount[g] = int64(len(gapLanes[g]))
+	if longCount > 0 {
+		gapLanes := make([][][]cycleSpan, gaps)
+		order := make([]int, 0, longCount)
+		for i, lk := range links {
+			if lk.long {
+				order = append(order, i)
+			}
+		}
+		slices.SortStableFunc(order, func(a, b int) int {
+			la, lb := links[a], links[b]
+			if la.end != lb.end {
+				if la.end < lb.end {
+					return -1
+				}
+				return 1
+			}
+			ca, cb := ops[la.to].Cycle, ops[lb.to].Cycle
+			if ca != cb {
+				if ca < cb {
+					return -1
+				}
+				return 1
+			}
+			return 0
+		})
+		for _, index := range order {
+			lk := links[index]
+			fromCol, toCol := colOf[lk.from], colOf[lk.to]
+			var gap int
+			if fromCol < toCol || (fromCol == toCol && !lk.right) {
+				gap = toCol
+			} else {
+				gap = toCol + 1
+			}
+			sp := cycleSpan{start: lk.end, end: ops[lk.to].Cycle - 1}
+			lane := firstFree(&gapLanes[gap], sp)
+			links[index].gap = gap
+			links[index].lane = lane
+		}
+		for g := 0; g < gaps; g++ {
+			laneCount[g] = int64(len(gapLanes[g]))
+		}
 	}
 
 	// Tracks: one per producer in each routing zone it crosses.
@@ -230,14 +242,17 @@ func ComputeLayout(s *Schedule) *Scene {
 			pushOnce(&zoneNets[ops[lk.to].Cycle-1], lk.from)
 		}
 	}
+	tagCount := 0
 	for index := range ops {
 		if !used[index] {
 			zoneTag[ops[index].Cycle+ops[index].Latency-1] = true
+			tagCount++
 		}
 	}
 
 	// Precompute operator counts per cycle in one linear pass.
 	cycleCounts := make([][3]uint32, cycles)
+	totalStages := 0
 	for i := range ops {
 		op := &ops[i]
 		ki := kindIndex(op.Kind)
@@ -246,12 +261,21 @@ func ComputeLayout(s *Schedule) *Scene {
 		for c := start; c < end; c++ {
 			cycleCounts[c][ki]++
 		}
+		if op.Latency > 1 {
+			totalStages += int(op.Latency - 1)
+		}
+	}
+
+	totalTracks := 0
+	for cycle := 0; cycle < cycles; cycle++ {
+		totalTracks += len(zoneNets[cycle])
 	}
 
 	// Bands.
 	bands := make([]Band, 0, cycles)
 	y := head
 	trackY := make([][]netTrack, cycles)
+	trackSlab := make([]netTrack, 0, totalTracks)
 	for cycle := 0; cycle < cycles; cycle++ {
 		tracks := int64(len(zoneNets[cycle]))
 		var tag int64
@@ -267,17 +291,18 @@ func ComputeLayout(s *Schedule) *Scene {
 		room := y + h - start
 		first := start + (room-max(tracks-1, 0)*trackSpacing)/2
 		if len(zoneNets[cycle]) > 0 {
-			trackY[cycle] = make([]netTrack, len(zoneNets[cycle]))
+			tStart := len(trackSlab)
 			for k, net := range zoneNets[cycle] {
-				trackY[cycle][k] = netTrack{net: net, y: first + int64(k)*trackSpacing}
+				trackSlab = append(trackSlab, netTrack{net: net, y: first + int64(k)*trackSpacing})
 			}
+			trackY[cycle] = trackSlab[tStart:len(trackSlab):len(trackSlab)]
 		}
 		bands = append(bands, Band{
 			Y:      y,
 			H:      h,
 			Cycle:  uint32(cycle),
 			Counts: cycleCounts[cycle],
-			Row:    y + padTop + BoxH/2,
+			Row:    y + padTopBoxMid,
 		})
 		y += h
 	}
@@ -323,8 +348,9 @@ func ComputeLayout(s *Schedule) *Scene {
 	}
 	var cellW int64 = 30
 	if hasBands {
-		countStr := strconv.FormatUint(uint64(maxCount), 10)
-		cellW = max(draw.Measure(countStr, cellPt, true)+draw.Measure("\u00f7", cellPt, true)+14, 30)
+		var countArr [24]byte
+		countBuf := strconv.AppendUint(countArr[:0], uint64(maxCount), 10)
+		cellW = max(draw.Measure(string(countBuf), cellPt, true)+draw.Measure("\u00f7", cellPt, true)+14, 30)
 	}
 	usageX := x + usageGap
 	width := usageX + 3*cellW + 2*cellGap + 8
@@ -341,6 +367,10 @@ func ComputeLayout(s *Schedule) *Scene {
 
 	// Cards.
 	units := make([]Unit, len(ops))
+	var stagesSlab []int64
+	if totalStages > 0 {
+		stagesSlab = make([]int64, 0, totalStages)
+	}
 	for index := range ops {
 		op := &ops[index]
 		col := cols[colOf[index]]
@@ -349,10 +379,11 @@ func ComputeLayout(s *Schedule) *Scene {
 		top := first.Y + padTop
 		var stages []int64
 		if op.Latency > 1 {
-			stages = make([]int64, 0, op.Latency-1)
+			sStart := len(stagesSlab)
 			for c := op.Cycle + 1; c < op.Cycle+op.Latency; c++ {
-				stages = append(stages, bands[c].Y)
+				stagesSlab = append(stagesSlab, bands[c].Y)
 			}
+			stages = stagesSlab[sStart:len(stagesSlab):len(stagesSlab)]
 		}
 		units[index] = Unit{
 			X:       col.x,
@@ -370,7 +401,25 @@ func ComputeLayout(s *Schedule) *Scene {
 
 	// Wires.
 	wires := make([]Wire, 0, len(links))
-	netWires := make([][]int, len(ops))
+	netCounts := make([]int, len(ops))
+	totalPts := 0
+	for _, lk := range links {
+		netCounts[lk.from]++
+		if lk.long {
+			totalPts += 6
+		} else {
+			totalPts += 4
+		}
+	}
+	ptSlab := make([]draw.Point, 0, totalPts)
+	netOffsets := make([]int, len(ops)+1)
+	for i, c := range netCounts {
+		netOffsets[i+1] = netOffsets[i] + c
+	}
+	netWireSlab := make([]int, len(links))
+	netCursor := make([]int, len(ops))
+	copy(netCursor, netOffsets[:len(ops)])
+
 	for _, lk := range links {
 		from := &units[lk.from]
 		to := &units[lk.to]
@@ -382,28 +431,25 @@ func ComputeLayout(s *Schedule) *Scene {
 			portX = to.X + to.W/3
 		}
 		outTrack := findTrack(trackY[lk.end], lk.from)
-		capPts := 4
-		if lk.long {
-			capPts = 6
-		}
-		points := make([]draw.Point, 0, capPts)
-		points = append(points, exit, draw.Point{X: exit.X, Y: outTrack})
+		pStart := len(ptSlab)
+		ptSlab = append(ptSlab, exit, draw.Point{X: exit.X, Y: outTrack})
 		if lk.long {
 			lx := laneX(lk.gap, lk.lane)
 			inTrack := findTrack(trackY[ops[lk.to].Cycle-1], lk.from)
-			points = append(points,
+			ptSlab = append(ptSlab,
 				draw.Point{X: lx, Y: outTrack},
 				draw.Point{X: lx, Y: inTrack},
 				draw.Point{X: portX, Y: inTrack},
 			)
 		} else {
-			points = append(points, draw.Point{X: portX, Y: outTrack})
+			ptSlab = append(ptSlab, draw.Point{X: portX, Y: outTrack})
 		}
-		points = append(points, draw.Point{X: portX, Y: to.Y - 6})
+		ptSlab = append(ptSlab, draw.Point{X: portX, Y: to.Y - 6})
 		wireIdx := len(wires)
-		netWires[lk.from] = append(netWires[lk.from], wireIdx)
+		netWireSlab[netCursor[lk.from]] = wireIdx
+		netCursor[lk.from]++
 		wires = append(wires, Wire{
-			Points: points,
+			Points: ptSlab[pStart:len(ptSlab):len(ptSlab)],
 			Kind:   from.Kind,
 			Tip:    draw.Point{X: portX, Y: to.Y},
 		})
@@ -412,22 +458,32 @@ func ComputeLayout(s *Schedule) *Scene {
 	// Branch dots, and a register wherever a value crosses a clock edge.
 	var dots []Mark
 	var registers []Mark
-	seenRegs := make(map[draw.Point]struct{})
 	var innerBands []Band
 	if len(bands) > 1 {
 		innerBands = bands[1:]
 	}
-	for net, wireIndices := range netWires {
+	var seenRegs map[draw.Point]struct{}
+	if len(innerBands) > 0 && len(links) > 0 {
+		seenRegs = make(map[draw.Point]struct{}, len(links))
+	}
+	var pathsBuf [][]draw.Point
+	for net := 0; net < len(ops); net++ {
+		wireIndices := netWireSlab[netOffsets[net]:netOffsets[net+1]]
 		if len(wireIndices) == 0 {
 			continue
 		}
 		kind := units[net].Kind
-		paths := make([][]draw.Point, len(wireIndices))
-		for i, wi := range wireIndices {
-			paths[i] = wires[wi].Points
+		if len(wireIndices) >= 2 {
+			pathsBuf = pathsBuf[:0]
+			for _, wi := range wireIndices {
+				pathsBuf = append(pathsBuf, wires[wi].Points)
+			}
+			for _, pt := range draw.Junctions(pathsBuf) {
+				dots = append(dots, Mark{X: pt.X, Y: pt.Y, Kind: kind})
+			}
 		}
-		for _, pt := range draw.Junctions(paths) {
-			dots = append(dots, Mark{X: pt.X, Y: pt.Y, Kind: kind})
+		if len(innerBands) == 0 {
+			continue
 		}
 		for _, wi := range wireIndices {
 			pts := wires[wi].Points
@@ -456,16 +512,19 @@ func ComputeLayout(s *Schedule) *Scene {
 
 	// A result that nothing reads leaves through a pill under its card.
 	var tags []Tag
-	for index := range units {
-		if !used[index] {
-			u := &units[index]
-			tags = append(tags, Tag{
-				X:    u.X + u.W/2,
-				Y:    u.Y + u.H,
-				W:    max(draw.Snap(draw.Measure(u.Result, cellPt, true)+16), 28),
-				Text: u.Result,
-				Kind: u.Kind,
-			})
+	if tagCount > 0 {
+		tags = make([]Tag, 0, tagCount)
+		for index := range units {
+			if !used[index] {
+				u := &units[index]
+				tags = append(tags, Tag{
+					X:    u.X + u.W/2,
+					Y:    u.Y + u.H,
+					W:    max(draw.Snap(draw.Measure(u.Result, cellPt, true)+16), 28),
+					Text: u.Result,
+					Kind: u.Kind,
+				})
+			}
 		}
 	}
 
@@ -573,12 +632,12 @@ func kindIndex(kind Kind) int {
 	}
 }
 
-func placeColumns(ops []Op, exprWidth func(int) int64) ([]column, []int) {
+func placeColumns(ops []Op, exprs []measuredExpr) ([]column, []int) {
 	var cols []column
 	colOf := make([]int, len(ops))
 	for i := range ops {
 		op := &ops[i]
-		w := cardWidthMeasured(exprWidth(i), op.Result, op.Latency)
+		w := cardWidthMeasured(exprs[i].w, op.Result, op.Latency)
 		slot := -1
 		for idx, c := range cols {
 			if c.free <= op.Cycle {
@@ -602,22 +661,30 @@ func placeColumns(ops []Op, exprWidth func(int) int64) ([]column, []int) {
 }
 
 func expression(op *Op) string {
-	return formatOperand(op.Left) + " " + Symbol(op.Kind) + " " + formatOperand(op.Right)
+	var bufArr [64]byte
+	buf := appendOperandBytes(bufArr[:0], op.Left)
+	buf = append(buf, ' ')
+	buf = append(buf, Symbol(op.Kind)...)
+	buf = append(buf, ' ')
+	buf = appendOperandBytes(buf, op.Right)
+	return string(buf)
 }
 
-func formatOperand(op Operand) string {
+func appendOperandBytes(dst []byte, op Operand) []byte {
 	if op.IsConst {
-		return strconv.FormatInt(op.Const, 10)
+		return strconv.AppendInt(dst, op.Const, 10)
 	}
-	return op.Name
+	return append(dst, op.Name...)
 }
 
 func cardWidthMeasured(exprW int64, result string, latency uint32) int64 {
 	body := ExprX + exprW + Space + Arrow + draw.Measure(result, labelPt, true) + 14
 	var busy int64
 	if latency > 1 {
-		busyText := strconv.FormatUint(uint64(latency), 10) + " cycles"
-		busy = draw.Measure(busyText, 10.0, false) + 24
+		var busyArr [32]byte
+		busyBuf := strconv.AppendUint(busyArr[:0], uint64(latency), 10)
+		busyBuf = append(busyBuf, " cycles"...)
+		busy = draw.Measure(string(busyBuf), 10.0, false) + 24
 	}
 	return max(draw.Snap(max(body, busy)), 84)
 }

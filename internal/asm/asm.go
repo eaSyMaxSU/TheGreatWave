@@ -6,8 +6,6 @@
 package asm
 
 import (
-	"fmt"
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -140,7 +138,7 @@ func shiftErrOffset(err *errs.Error, base int) *errs.Error {
 
 func remarkFromLine(line scan.RawLine) scan.Remark {
 	return scan.Remark{
-		Leading:     slices.Clone(line.Leading),
+		Leading:     line.Leading,
 		Trailing:    line.Trailing,
 		HasTrailing: line.HasTrailing,
 	}
@@ -172,7 +170,7 @@ func Parse(source string) (*Chart, *errs.Error) {
 	for index < len(lines) {
 		line := lines[index]
 		if line.Text == "" {
-			chart.Notes.End = slices.Clone(line.Leading)
+			chart.Notes.End = line.Leading
 			break
 		}
 		if line.Indent != 0 {
@@ -235,7 +233,7 @@ func Parse(source string) (*Chart, *errs.Error) {
 			return nil, shiftErrOffset(err, base)
 		}
 		at := line.At
-		leading := slices.Clone(line.Leading)
+		leading := line.Leading
 		trailing := line.Trailing
 		hasTrailing := line.HasTrailing
 		index++
@@ -325,7 +323,7 @@ func parseBody(lines []scan.RawLine, index *int, parent int) ([]Line, Exit, *err
 		}
 		outputs = append(outputs, Line{
 			Text:        body,
-			Leading:     slices.Clone(line.Leading),
+			Leading:     line.Leading,
 			Trailing:    line.Trailing,
 			HasTrailing: line.HasTrailing,
 		})
@@ -349,7 +347,7 @@ func parseDecision(lines []scan.RawLine, index *int, depth uint32) (*Decision, *
 	}
 	headerIndent := line.Indent
 	at := line.At
-	leading := slices.Clone(line.Leading)
+	leading := line.Leading
 	trailing := line.Trailing
 	hasTrailing := line.HasTrailing
 	*index++
@@ -454,7 +452,7 @@ func parseBranch(lines []scan.RawLine, index *int, depth uint32) (byte, Branch, 
 	if err != nil {
 		return 0, Branch{}, err
 	}
-	leading := slices.Clone(line.Leading)
+	leading := line.Leading
 	trailing := line.Trailing
 	hasTrailing := line.HasTrailing
 	at := line.At
@@ -577,7 +575,7 @@ func parseUnconditional(line scan.RawLine) (Link, *errs.Error) {
 	return Link{
 		Target:      target,
 		At:          line.At,
-		Leading:     slices.Clone(line.Leading),
+		Leading:     line.Leading,
 		Trailing:    line.Trailing,
 		HasTrailing: line.HasTrailing,
 	}, nil
@@ -789,6 +787,8 @@ func Format(chart *Chart) string {
 		return ""
 	}
 	var out strings.Builder
+	est := 32 + len(chart.Title) + len(chart.Footer) + len(chart.States)*64
+	out.Grow(est)
 	writeComments(&out, 0, chart.Notes.ASM.Leading)
 	out.WriteString("@asm")
 	writeTrailing(&out, chart.Notes.ASM.HasTrailing, chart.Notes.ASM.Trailing)
@@ -965,6 +965,7 @@ func writeParen(out *strings.Builder, txt string) {
 }
 
 func writeQuoted(out *strings.Builder, value string) {
+	const hexDigits = "0123456789abcdef"
 	out.WriteByte('"')
 	for _, c := range value {
 		switch c {
@@ -980,7 +981,9 @@ func writeQuoted(out *strings.Builder, value string) {
 			out.WriteString(`\t`)
 		default:
 			if c >= 0 && c <= 0x1f {
-				fmt.Fprintf(out, `\u%04x`, uint32(c))
+				out.WriteString(`\u00`)
+				out.WriteByte(hexDigits[(c>>4)&0xf])
+				out.WriteByte(hexDigits[c&0xf])
 			} else {
 				out.WriteRune(c)
 			}

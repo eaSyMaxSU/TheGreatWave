@@ -35,10 +35,14 @@ func Write(chart *Chart, scene *Scene, out []byte, indent uint8, s *scheme.Schem
 		descBuf = append(descBuf, state.Name...)
 	}
 
-	need := 1024 + len(scene.Nodes)*640 + len(scene.Paths)*140 + len(scene.Digits)*96
+	need := 1024 + int64(len(scene.Nodes))*640 + int64(len(scene.Paths))*140 + int64(len(scene.Digits))*96
 	out = out[:0]
-	if cap(out) == 0 {
-		out = make([]byte, 0, need)
+	if need > int64(cap(out)) {
+		const maxCap = int64(int(^uint(0) >> 1))
+		if need > maxCap {
+			need = maxCap
+		}
+		out = make([]byte, 0, int(need))
 	}
 
 	title := "ASM chart"

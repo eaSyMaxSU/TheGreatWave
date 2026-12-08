@@ -16,6 +16,12 @@ func Write(net *Netlist, scene *Scene, out []byte, indent uint8, s *scheme.Schem
 	if s == nil {
 		s = &scheme.Light
 	}
+	if net == nil {
+		net = &Netlist{}
+	}
+	if scene == nil {
+		scene = ComputeLayout(net)
+	}
 	gates := len(net.Gates)
 	noun := "gates"
 	if gates == 1 {
@@ -25,10 +31,14 @@ func Write(net *Netlist, scene *Scene, out []byte, indent uint8, s *scheme.Schem
 	descBuf := svgw.AppendI64(descArr[:0], int64(gates))
 	descBuf = append(descBuf, ' ')
 	descBuf = append(descBuf, noun...)
-	need := 1024 + len(scene.Gates)*640 + len(scene.Wires)*140 + len(scene.Pills)*256 + len(scene.Nets)*128
+	need := 1024 + int64(len(scene.Gates))*640 + int64(len(scene.Wires))*140 + int64(len(scene.Pills))*256 + int64(len(scene.Nets))*128
 	out = out[:0]
-	if cap(out) == 0 {
-		out = make([]byte, 0, need)
+	if need > int64(cap(out)) {
+		const maxCap = int64(int(^uint(0) >> 1))
+		if need > maxCap {
+			need = maxCap
+		}
+		out = make([]byte, 0, int(need))
 	}
 	title := "Gate netlist"
 	if scene.HasTitle {
