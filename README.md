@@ -832,25 +832,33 @@ This harness compares one-shot warm/fresh rendering, retained layouts, and `--co
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
 ```
 
-`go.mod` pins Go `1.27.4` (and `.github/workflows/release.yml` pins `GO_VERSION: "1.27.4"`). Conservative ISA settings (`GOAMD64=v1`, `GOARM64=v8.0`, `GOARM=7`) are used for all release binaries so they run on baseline CPUs without requiring newer instruction-set extensions.
+`go.mod` pins Go `1.27.4`. Conservative ISA settings (`GOAMD64=v1`, `GOARM64=v8.0`, `GOARM=7`) are used for all release binaries so they run on baseline CPUs without requiring newer instruction-set extensions.
 
-Run the **Release** workflow with a new tag such as `v1.0.0`, or push a `v*` tag; the tag must match `const Version` in `tgw.go`. The workflow verifies tests (including native `go test -race` on Linux, macOS, and Windows, native 32-bit `GOARCH=386`, and `CGO_ENABLED=0` cross-compilation of all 18 Linux/Windows/Darwin targets listed by `go tool dist list`), builds all 7 release targets, runs QEMU tests for ARM64/ARMv7 Linux, smoke-tests extracted binaries outside the source tree, and publishes the archives plus `SHA256SUMS` to GitHub Releases.
+Cross-compile for another OS/architecture by setting `GOOS`, `GOARCH`, and the corresponding ISA variable:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
+```
+
+To cut a release manually: keep the release tag (such as `v1.0.0`) aligned with `const Version` in `tgw.go`, run the verification commands in [Checks](#checks), build the 7 release targets listed below with `CGO_ENABLED=0 -trimpath -ldflags="-s -w"`, package each binary with `README.md`, `LICENSE`, and `examples/*.tgw` into its archive, smoke-test the extracted executable outside the source tree, generate `SHA256SUMS`, and upload the archives and checksums to GitHub Releases.
 
 ## Platforms
 
-Cross-compilation proves that Go produces a binary for a target; it does **not** prove native runtime compatibility or performance. The table below records the actual verification level for each first-class target (OS/kernel/CPU minimums follow [Go's Minimum Requirements](https://go.dev/wiki/MinimumRequirements) for Go 1.27):
+Cross-compilation proves that Go produces a binary for a target; it does **not** prove native runtime compatibility or performance. The table below records the actual local verification level for each first-class target (OS/kernel/CPU minimums follow [Go's Minimum Requirements](https://go.dev/wiki/MinimumRequirements) for Go 1.27):
 
-| Target | Release archive | Local v1.0.0 release host (Windows amd64) | GitHub Actions Release CI | Minimum OS / Kernel / CPU |
-| --- | --- | --- | --- | --- |
-| `linux/amd64` | `tgw-v1.0.0-linux-amd64.tar.gz` | **build-only** | **native-tested** (`ubuntu-22.04`, `-race`) | Linux kernel 3.2+, x86-64 (`GOAMD64=v1`), static binary |
-| `linux/arm64` | `tgw-v1.0.0-linux-arm64.tar.gz` | **build-only** | **emulator-tested** (`qemu-aarch64`) | Linux kernel 3.2+, ARMv8.0-A (`GOARM64=v8.0`), static binary (Raspberry Pi 3/4/5/Zero 2 W 64-bit) |
-| `linux/arm` (`GOARM=7`) | `tgw-v1.0.0-linux-armv7.tar.gz` | **build-only** | **emulator-tested** (`qemu-arm`, 32-bit) | Linux kernel 3.2+, ARMv7 hard-float (`GOARM=7`), static binary (Raspberry Pi 2/3/4/Zero 2 W 32-bit) |
-| `windows/amd64` | `tgw-v1.0.0-windows-amd64.zip` | **native-tested** (full suite + CLI smoke) | **native-tested** (`windows-2022`, `-race`) | Windows 10 / Server 2016+, x86-64 (`GOAMD64=v1`) |
-| `windows/arm64` | `tgw-v1.0.0-windows-arm64.zip` | **build-only** | **build-only** | Windows 10 / 11 ARM64 (`GOARM64=v8.0`) |
-| `darwin/amd64` | `tgw-v1.0.0-darwin-amd64.tar.gz` | **build-only** | **build-only** | macOS 12 Monterey+, x86-64 (`GOAMD64=v1`) |
-| `darwin/arm64` | `tgw-v1.0.0-darwin-arm64.tar.gz` | **build-only** | **native-tested** (`macos-15`, `-race`) | macOS 12 Monterey+, ARM64 (`GOARM64=v8.0`) |
+| Target | Release archive | Local v1.0.0 release host (Windows amd64) | Minimum OS / Kernel / CPU |
+| --- | --- | --- | --- |
+| `linux/amd64` | `tgw-v1.0.0-linux-amd64.tar.gz` | **build-only** | Linux kernel 3.2+, x86-64 (`GOAMD64=v1`), static binary |
+| `linux/arm64` | `tgw-v1.0.0-linux-arm64.tar.gz` | **build-only** | Linux kernel 3.2+, ARMv8.0-A (`GOARM64=v8.0`), static binary (Raspberry Pi 3/4/5/Zero 2 W 64-bit) |
+| `linux/arm` (`GOARM=7`) | `tgw-v1.0.0-linux-armv7.tar.gz` | **build-only** | Linux kernel 3.2+, ARMv7 hard-float (`GOARM=7`), static binary (Raspberry Pi 2/3/4/Zero 2 W 32-bit) |
+| `windows/amd64` | `tgw-v1.0.0-windows-amd64.zip` | **native-tested** (full suite + CLI smoke) | Windows 10 / Server 2016+, x86-64 (`GOAMD64=v1`) |
+| `windows/arm64` | `tgw-v1.0.0-windows-arm64.zip` | **build-only** | Windows 10 / 11 ARM64 (`GOARM64=v8.0`) |
+| `darwin/amd64` | `tgw-v1.0.0-darwin-amd64.tar.gz` | **build-only** | macOS 12 Monterey+, x86-64 (`GOAMD64=v1`) |
+| `darwin/arm64` | `tgw-v1.0.0-darwin-arm64.tar.gz` | **build-only** | macOS 12 Monterey+, ARM64 (`GOARM64=v8.0`) |
 
-Additionally, `windows/386` (32-bit arithmetic & bounds checks via WoW64) is **native-tested** locally and in CI, and the remaining 10 `linux/*` targets in `go tool dist list` (`386`, `loong64`, `mips`, `mips64`, `mips64le`, `mipsle`, `ppc64`, `ppc64le`, `riscv64`, `s390x`) are **build-only** verified under `CGO_ENABLED=0`. Raspberry Pi hardware smoke testing is recommended when deploying on real Pi boards; emulator testing does not replace native hardware verification. CRLF sources render the same picture as LF on every platform.
+Additionally, `windows/386` (32-bit arithmetic & bounds checks via WoW64) is **native-tested** locally, and the remaining 10 `linux/*` targets in `go tool dist list` (`386`, `loong64`, `mips`, `mips64`, `mips64le`, `mipsle`, `ppc64`, `ppc64le`, `riscv64`, `s390x`) are **build-only** verified under `CGO_ENABLED=0`. Native smoke testing on the target OS/hardware (including real Raspberry Pi boards) is recommended when deploying cross-compiled binaries. CRLF sources render the same picture as LF on every platform.
 
 ## Troubleshooting
 
