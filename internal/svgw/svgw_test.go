@@ -102,8 +102,7 @@ func TestEscapingReplacesInvalidUTF8WithReplacementChar(t *testing.T) {
 }
 
 func TestPrettyPrintingVerticalTabNotASCIIWhitespace(t *testing.T) {
-	// Rust u8::is_ascii_whitespace excludes 0x0B (\v), so <text\v> is not
-	// recognized as a preserved <text> tag.
+	// A vertical tab is not XML whitespace, so this is not a preserved <text> tag.
 	src := []byte("<svg><text\v><g/></text\v></svg>")
 	got := string(Prettify(src, 2))
 	want := "<svg>\n  <text\v>\n    <g/>\n  </text\v>\n</svg>\n"
@@ -184,7 +183,7 @@ func TestScopeHasherAndScopeFixedIDs(t *testing.T) {
 	}
 }
 
-func TestScopeHasherMatchesRustGolden(t *testing.T) {
+func TestScopeHasherMatchesGolden(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "asm.svg"))
 	if err != nil {
 		t.Fatalf("read asm.svg: %v", err)

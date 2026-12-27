@@ -7,9 +7,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,44 +17,6 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave"
 	"github.com/eaSyMaxSU/TheGreatWave/scheme"
 )
-
-func findRustRefBin() string {
-	if env := os.Getenv("TGW_RUST_REF"); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env
-		}
-	}
-	exe := "tgw"
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
-	cand := filepath.Join("target", "release", exe)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return ""
-}
-
-func runRustRef(t *testing.T, bin string, stdin []byte, args ...string) (stdout, stderr []byte, exitCode int) {
-	t.Helper()
-	cmd := exec.Command(bin, args...)
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			t.Fatalf("exec %s %v: %v", bin, args, err)
-		}
-	}
-	return outBuf.Bytes(), errBuf.Bytes(), exitCode
-}
 
 func collectTGWFiles(t *testing.T) []string {
 	t.Helper()
@@ -371,73 +331,6 @@ func TestAll75FixturesAndExamplesInvariants(t *testing.T) {
 	}
 }
 
-func TestDifferentialAgainstRustReference(t *testing.T) {
-	refBin := findRustRefBin()
-	if refBin == "" {
-		t.Skip("Rust reference binary not built (set TGW_RUST_REF or run `cargo build --locked --release`)")
-	}
-	files := collectTGWFiles(t)
-	for _, rel := range files {
-		slash := filepath.ToSlash(rel)
-		t.Run(slash, func(t *testing.T) {
-			raw, err := os.ReadFile(rel)
-			if err != nil {
-				t.Fatalf("read %s: %v", rel, err)
-			}
-			source := string(raw)
-
-			// Compact SVG
-			refCompact, refErr, refCode := runRustRef(t, refBin, raw)
-			if refCode != 0 || len(refErr) != 0 {
-				t.Fatalf("rust ref compact failed: code=%d err=%q", refCode, refErr)
-			}
-			gotCompact, err := tgw.Render(source)
-			if err != nil {
-				t.Fatalf("go Render: %v", err)
-			}
-			if gotCompact+"\n" != string(refCompact) {
-				t.Fatalf("compact SVG mismatch vs Rust (go=%dB rust=%dB)", len(gotCompact)+1, len(refCompact))
-			}
-
-			// Indent 2 & 255
-			for _, indent := range []uint8{2, 255} {
-				refInd, refErr, refCode := runRustRef(t, refBin, raw, "--indent", strconv.Itoa(int(indent)))
-				if refCode != 0 || len(refErr) != 0 {
-					t.Fatalf("rust ref indent=%d failed: code=%d err=%q", indent, refCode, refErr)
-				}
-				var gotInd []byte
-				if err := tgw.RenderOpts(source, &gotInd, indent); err != nil {
-					t.Fatalf("go RenderOpts(%d): %v", indent, err)
-				}
-				got := string(gotInd)
-				if !strings.HasSuffix(got, "\n") {
-					got += "\n"
-				}
-				if got != string(refInd) {
-					t.Fatalf("indent=%d SVG mismatch vs Rust (go=%dB rust=%dB)", indent, len(got), len(refInd))
-				}
-			}
-
-			// --convert
-			refConv, refErr, refCode := runRustRef(t, refBin, raw, "--convert")
-			if refCode != 0 || len(refErr) != 0 {
-				t.Fatalf("rust ref --convert failed: code=%d err=%q", refCode, refErr)
-			}
-			gotConv, err := tgw.ToTGW(source)
-			if err != nil {
-				t.Fatalf("go ToTGW: %v", err)
-			}
-			wantConv := string(refConv)
-			if !strings.HasSuffix(gotConv, "\n") {
-				gotConv += "\n"
-			}
-			if gotConv != wantConv {
-				t.Fatalf("ToTGW mismatch vs Rust:\ngo:\n%s\nrust:\n%s", gotConv, wantConv)
-			}
-		})
-	}
-}
-
 func TestWaveEdgeCasesAndHandoffSection2(t *testing.T) {
 	// Long 10,000-cycle clock is constant paint.
 	shortClk, err := tgw.Render("clk: p...")
@@ -549,7 +442,7 @@ func TestWaveEdgeCasesAndHandoffSection2(t *testing.T) {
 		t.Fatalf("literal text corrupted")
 	}
 
-	// Special conversion round-trips from tests/native.rs.
+	// Special conversion round-trips.
 	for _, src := range []string{
 		"\"a:b; 🌊\": 23 => \"a # b\" \"line\\n\\u0001\\uD83C\\uDF0A\"\n",
 		"@empty\n",
@@ -602,7 +495,7 @@ func TestWaveEdgeCasesAndHandoffSection2(t *testing.T) {
 		"clk: p........... ; period=1e14\n",
 		"clk: 010101010101 ; period=1e14\n",
 		strings.Repeat("@group nested\n", 65) + "clk:p\n" + strings.Repeat("@end\n", 65),
-		// Malformed SVG path cases from src/path.rs
+		// Malformed SVG paths.
 		"a: path !\n",
 		"a: path 0 0\n",
 		"a: path ,0 0\n",
@@ -1013,21 +906,6 @@ func TestDoubleBOMInvalidUTF8AndClonedWaveErr(t *testing.T) {
 		}
 	}
 
-	// If Rust reference binary is available, verify double-BOM parity directly.
-	if refBin := findRustRefBin(); refBin != "" {
-		refOut, refErr, refCode := runRustRef(t, refBin, []byte(doubleBOMWave))
-		if refCode != 0 || len(refErr) != 0 {
-			t.Fatalf("rust ref doubleBOMWave failed: code=%d err=%q", refCode, refErr)
-		}
-		if gotDouble+"\n" != string(refOut) {
-			t.Fatalf("doubleBOMWave mismatch vs Rust (go=%dB rust=%dB)", len(gotDouble)+1, len(refOut))
-		}
-		_, _, asmRefCode := runRustRef(t, refBin, []byte(doubleBOMAsm))
-		if asmRefCode == 0 {
-			t.Fatalf("expected rust ref to reject doubleBOMAsm")
-		}
-	}
-
 	// 2. Invalid UTF-8 rejected at library boundary with exact byte offset and cleared *out.
 	invalidCases := []struct {
 		name   string
@@ -1115,7 +993,6 @@ func TestDoubleBOMInvalidUTF8AndClonedWaveErr(t *testing.T) {
 }
 
 func TestMalformedInputsAreBounded(t *testing.T) {
-	// Deterministic generators ported from tests/native.rs and tests/render.rs.
 	{
 		alphabet := []rune{':', ';', '=', '>', '#', '@', '[', ']', '\'', '"', '\\', ' ', '\n', 'p', '.', '0', '波'}
 		var state uint64 = 92761

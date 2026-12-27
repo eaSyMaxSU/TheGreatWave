@@ -1,5 +1,4 @@
-// Package cli implements the tgw command-line interface, matching the Rust
-// reference binary's flag parsing, file safety checks, and Unicode diagnostics.
+// Package cli handles flags, file safety checks and diagnostics for tgw.
 package cli
 
 import (
@@ -34,14 +33,18 @@ const HelpText = "The Great Wave \u2014 ASIC timing diagrams in a text language 
 	"  -i, --input PATH     Input file (alternative to positional INPUT)\n" +
 	"  -o, --output PATH    Write output to a file; omit or use - for stdout\n" +
 	"      --convert        Reprint input as canonical .tgw text\n" +
+	"      --check          Validate the full render and print a report instead of SVG\n" +
+	"      --json           With --check, write the report or diagnostic as JSON to stdout\n" +
+	"      --theme NAME     SVG palette: light (default) or dark\n" +
 	"  -t, --indent N       Indent SVG output by N spaces (default: compact)\n" +
 	"  -h, --help           Show this help\n" +
 	"  -v, --version        Show version\n" +
 	"\n" +
 	"Examples:\n" +
 	"  tgw diagram.tgw -o diagram.svg\n" +
+	"  tgw --check --json diagram.tgw\n" +
 	"  tgw diagram.tgw --convert\n" +
-	"  tgw < diagram.tgw > diagram.svg\n" +
+	"  tgw --theme dark < diagram.tgw > dark.svg\n" +
 	"\n" +
 	"Language:\n" +
 	"  One signal per line: name: wave => labels ; node=\n" +
@@ -60,16 +63,10 @@ const HelpText = "The Great Wave \u2014 ASIC timing diagrams in a text language 
 	"  A file that starts with @gtl is a gate netlist. Signals run left to right.\n" +
 	"  not takes one input, mux takes a select and two data inputs, and the rest take two.\n" +
 	"\n" +
-	"Additional options:\n" +
-	"      --check          Validate the full render and print a report instead of SVG\n" +
-	"      --json           With --check, write the report or diagnostic as JSON to stdout\n" +
-	"      --theme NAME     SVG palette: light (default) or dark\n" +
-	"\n" +
 	"Diagram examples (one input each):\n" + guide.Examples
 
-// Runner provides the version string and diagram operations used by the CLI.
+// Runner provides the diagram operations used by the CLI.
 type Runner struct {
-	Version      string
 	RenderThemed func(src string, out *[]byte, indent uint8, theme *tgw.Scheme) error
 	ToTGW        func(src string) (string, error)
 	Check        func(src string) (tgw.Report, error)
@@ -127,11 +124,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer, runner Runner) error 
 	case actionHelp:
 		return writeStdout(stdout, []byte(HelpText))
 	case actionVersion:
-		version := runner.Version
-		if version == "" {
-			version = tgw.Version
-		}
-		return writeStdout(stdout, []byte(version+"\n"))
+		return writeStdout(stdout, []byte(tgw.Version+"\n"))
 	}
 
 	hasFileInput := opts.hasInput && opts.input != "-"
@@ -157,7 +150,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer, runner Runner) error 
 			return fmt.Errorf("stdin: %v", err)
 		}
 	}
-	// Check locates invalid UTF-8 in the source; other modes keep the Rust stream error.
+	// Check locates invalid UTF-8 in the source; other modes report a stream error.
 	if opts.action != actionCheck && !utf8.Valid(raw) {
 		return fmt.Errorf("%s: stream did not contain valid UTF-8", label)
 	}
@@ -317,8 +310,7 @@ func parseOptions(args []string) (options, error) {
 	return cfg, nil
 }
 
-// parseUint8 matches Rust's u8::from_str: optional leading '+' followed by one or
-// more ASCII digits representing 0..=255.
+// parseUint8 accepts an optional '+' and ASCII digits representing 0 through 255.
 func parseUint8(s string) (uint8, bool) {
 	if s == "" {
 		return 0, false

@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -680,27 +678,9 @@ func TestUnicodeWidthsAndEmptyTitleFooter(t *testing.T) {
 	}
 }
 
-func findRustBinary(root string) string {
-	if env := os.Getenv("TGW_RUST_REF"); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env
-		}
-	}
-	name := "tgw"
-	if runtime.GOOS == "windows" {
-		name = "tgw.exe"
-	}
-	cand := filepath.Join(root, "target", "release", name)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return ""
-}
-
-func TestReferenceOutputParity(t *testing.T) {
+func TestExampleSnapshot(t *testing.T) {
 	root := repoRoot(t)
 
-	// Always verify committed examples/hls.svg.
 	exSource, err := os.ReadFile(filepath.Join(root, "examples", "hls.tgw"))
 	if err != nil {
 		t.Fatalf("read examples/hls.tgw: %v", err)
@@ -714,96 +694,10 @@ func TestReferenceOutputParity(t *testing.T) {
 	if !bytes.Equal(exGot, exExpected) {
 		t.Fatalf("examples/hls.svg mismatch (got %d bytes, want %d bytes)", len(exGot), len(exExpected))
 	}
-
-	rustBin := findRustBinary(root)
-	if rustBin == "" {
-		t.Skip("Rust reference binary not built (set TGW_RUST_REF or run cargo build --release)")
-	}
-
-	type target struct {
-		srcRel string
-		name   string
-	}
-	targets := []target{
-		{filepath.Join("examples", "hls.tgw"), "examples/hls"},
-		{filepath.Join("tests", "fixtures", "hls.tgw"), "tests/fixtures/hls"},
-	}
-	hlsDir := filepath.Join(root, "tests", "fixtures", "hls")
-	entries, err := os.ReadDir(hlsDir)
-	if err != nil {
-		t.Fatalf("ReadDir(%s): %v", hlsDir, err)
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".tgw") {
-			stem := strings.TrimSuffix(entry.Name(), ".tgw")
-			targets = append(targets, target{
-				filepath.Join("tests", "fixtures", "hls", entry.Name()),
-				"tests/fixtures/hls/" + stem,
-			})
-		}
-	}
-
-	tmpDir := t.TempDir()
-	for _, tgt := range targets {
-		t.Run(tgt.name, func(t *testing.T) {
-			srcPath := filepath.Join(root, tgt.srcRel)
-			srcBytes, err := os.ReadFile(srcPath)
-			if err != nil {
-				t.Fatalf("read source %s: %v", tgt.srcRel, err)
-			}
-			sched, parseErr := Parse(string(srcBytes))
-			if parseErr != nil {
-				t.Fatalf("Parse(%s): %v", tgt.srcRel, parseErr)
-			}
-			scene := ComputeLayout(sched)
-
-			runRust := func(args ...string) []byte {
-				outPath := filepath.Join(tmpDir, "out.tmp")
-				allArgs := append(append([]string{}, args...), srcPath, "-o", outPath)
-				cmd := exec.Command(rustBin, allArgs...)
-				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("rust %v failed: %v\n%s", allArgs, err, out)
-				}
-				b, err := os.ReadFile(outPath)
-				if err != nil {
-					t.Fatalf("read rust output: %v", err)
-				}
-				return b
-			}
-
-			// 1. Compact SVG (minus CLI trailing \n).
-			wantSVG := bytes.TrimSuffix(runRust(), []byte("\n"))
-			gotSVG, writeErr := Write(sched, scene, nil, 0, &scheme.Light)
-			if writeErr != nil {
-				t.Fatalf("Write(indent=0): %v", writeErr)
-			}
-			if !bytes.Equal(gotSVG, wantSVG) {
-				t.Fatalf("SVG mismatch for %s (got %d, want %d)", tgt.name, len(gotSVG), len(wantSVG))
-			}
-
-			// 2. Indented SVG (indent=2).
-			wantIndent2 := runRust("--indent", "2")
-			gotIndent2, writeErr := Write(sched, scene, nil, 2, &scheme.Light)
-			if writeErr != nil {
-				t.Fatalf("Write(indent=2): %v", writeErr)
-			}
-			if !bytes.Equal(gotIndent2, wantIndent2) {
-				t.Fatalf("indent2.svg mismatch for %s (got %d, want %d)", tgt.name, len(gotIndent2), len(wantIndent2))
-			}
-
-			// 3. Canonical .tgw output.
-			wantConv := runRust("--convert")
-			gotConv := []byte(Format(sched))
-			if !bytes.Equal(gotConv, wantConv) {
-				t.Fatalf("convert.tgw mismatch for %s:\ngot:\n%q\nwant:\n%q",
-					tgt.name, string(gotConv), string(wantConv))
-			}
-		})
-	}
 }
 
 func TestHLSErrorRawQuotingParity(t *testing.T) {
-	// Regression test for Rust src/hls.rs raw `"{...}"` formatting (no Go %q escaping).
+	// Diagnostics quote the original tokens without adding %q escapes.
 	cases := []struct {
 		source string
 		want   string

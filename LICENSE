@@ -32,6 +32,3 @@ SVG elliptical-arc endpoint-to-center conversion follows the SVG 2
 implementation notes:
 
   https://www.w3.org/TR/SVG2/implnote.html#ArcImplementationNotes
-
-The Rust sources in this repository are a separate implementation. Those
-references describe the wave language and arc geometry this renderer follows.

@@ -627,7 +627,7 @@ func Test128BitTickArithmeticAndThinning(t *testing.T) {
 }
 
 func TestAuditRegressionCases(t *testing.T) {
-	// 1. Unicode node label visibility matches Rust char::is_uppercase() (Lu | Other_Uppercase).
+	// 1. Hide uppercase node labels, including Unicode Other_Uppercase.
 	for _, hidden := range []string{"A", "Z", "Ω", "Ä", "Д", "Ⅰ"} {
 		if showNodeLabel(hidden) {
 			t.Fatalf("showNodeLabel(%q) = true, want false (uppercase hidden)", hidden)
@@ -703,7 +703,7 @@ func TestAuditRegressionCases(t *testing.T) {
 		t.Fatalf("tickPrecision extreme positive exp = %d, want 0", got)
 	}
 
-	// 6. pathExtent accepts subnormal underflow (1e-500 -> 0.0) matching Rust f64::from_str.
+	// 6. pathExtent accepts subnormal underflow (1e-500 -> 0.0).
 	if got, err := pathExtent("M0 0 L1e-500 0"); err != nil || got != 0.0 {
 		t.Fatalf("pathExtent(1e-500) = (%v, %v), want (0, nil)", got, err)
 	}
@@ -711,7 +711,7 @@ func TestAuditRegressionCases(t *testing.T) {
 		t.Fatalf("pathExtent(2.5, 1e-500) = (%v, %v), want (2.5, nil)", got, err)
 	}
 
-	// 7. Rust-compatible debug escaping of control chars in parser errors.
+	// 7. Escape control characters in parser errors.
 	if _, err := Parse("clk: p\x00\n"); err == nil || !strings.Contains(err.Message, `'\0'`) {
 		t.Fatalf("expected '\\0' in error, got %v", err)
 	}

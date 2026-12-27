@@ -54,8 +54,7 @@ func StripBOM(source string) (string, int) {
 	return source, 0
 }
 
-// ForEachLineInclusive iterates over s line-by-line (including trailing '\n'),
-// matching Rust's str::split_inclusive('\n') semantics.
+// ForEachLineInclusive visits each line with its trailing newline, if present.
 func ForEachLineInclusive(s string, fn func(raw string, offset int) *errs.Error) *errs.Error {
 	offset := 0
 	for offset < len(s) {
@@ -527,12 +526,12 @@ func unicodeEscape(s string, i *int, at int) (rune, *errs.Error) {
 	return r, nil
 }
 
-// Number parses a finite float64 in [lo, hi], matching Rust's f64::from_str syntax.
+// Number parses a finite decimal number in [lo, hi].
 func Number(s string, at int, lo, hi float64) (float64, *errs.Error) {
 	if len(s) == 0 {
 		return 0, errs.New(at, formatNumberRangeErr(lo, hi))
 	}
-	// Reject Go-specific float syntax (underscores, hex floats) that Rust's parse::<f64> rejects.
+	// ParseFloat also accepts underscores and hexadecimal floats.
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '_' || c == 'x' || c == 'X' {

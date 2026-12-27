@@ -12,7 +12,7 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 )
 
-// Shared timing-diagram layout geometry constants (from src/lib.rs).
+// Shared timing-diagram layout geometry constants.
 const (
 	XS     int64 = 20
 	YS     int64 = 20
@@ -218,7 +218,7 @@ func NodeSlots(node string) ([]Slot, *SlotError) {
 			if !IsWord(name) {
 				return nil, &SlotError{
 					Rel:     start,
-					Message: "node name " + formatRustDebug(name) + " must be letters, digits, or underscore",
+					Message: "node name " + quoteNodeName(name) + " must be letters, digits, or underscore",
 				}
 			}
 			slots = append(slots, Slot{Name: name})
@@ -240,7 +240,7 @@ func NodeSlots(node string) ([]Slot, *SlotError) {
 	return slots, nil
 }
 
-func formatRustDebug(s string) string {
+func quoteNodeName(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 2)
 	b.WriteByte('"')
@@ -297,7 +297,7 @@ func isEdgeName(name string) bool {
 	return IsWord(name)
 }
 
-// EdgeShapes lists all recognized @edge connectors, ordered consistently with Rust.
+// EdgeShapes lists all recognized @edge connectors.
 var EdgeShapes = []string{
 	"<-|->", "<-|>", "<-~>", "<~->", "<|->", "-|->", "<->", "-~>", "~->", "-|>", "|->", "<~>",
 	"-|-", "->", "~>", "-~", "~-", "-|", "|-", "+", "-", "~",

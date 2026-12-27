@@ -79,7 +79,7 @@ Render it, then open `handshake.svg` in a browser or image viewer:
 tgw handshake.tgw -o handshake.svg
 ```
 
-To build from source on desktop or directly on a Raspberry Pi (pure Go, zero external dependencies, no Rust or C compiler needed):
+To build the CLI from source on desktop or directly on a Raspberry Pi, you only need Go:
 
 ```sh
 git clone https://github.com/eaSyMaxSU/TheGreatWave.git
@@ -660,61 +660,15 @@ On Linux amd64 with Go 1.27.4, one warm-up and 100 samples per input, these were
 | Gates | 1.76 | 0.74 | 0.54 | 1.22 | 589 |
 | 1,000 bus values | 3.50 | 1.93 | 5.56 | 7.03 | 1,481 |
 
-For the 359,042-byte bus SVG, fetching the image costs more than rendering it. Use the report alone to check a draft, `@bounds` to show a detail, or the CLI to export a large SVG directly. The historical Rust comparisons below cover the original Go release.
+For the 359,042-byte bus SVG, fetching the image costs more than rendering it. Use the report alone to check a draft, `@bounds` to show a detail, or the CLI to export a large SVG directly.
 
-`tgw` v1.0.0 is written in pure Go (`CGO_ENABLED=0`, zero external dependencies, zero `unsafe`) with byte-for-byte SVG and `--convert` output identical to the Rust v0.3.0 reference (`222aeec`).
+### Go library throughput
 
-Measured on the same machine (**Intel Core Ultra 5 250K Plus, Windows amd64**), single-threaded (`GOMAXPROCS=1` for Go, release `opt-level=3`/`lto=fat`/`strip=symbols` on `rustc 1.98.0` for Rust, `go1.27.4` for Go), verifying byte-for-byte SVG and `--convert` parity outside the timed region:
-
-- **Stripped binary size (Windows amd64):** Go v1.0.0 `2,847,744 B` (~2.72 MiB) vs. Rust v0.3.0 `872,960 B` (~852.5 KiB) — Go is **3.26× larger** due to the embedded Go runtime and GC.
-- **Hot-buffer `memcpy` calibration (359,042-byte `bus_1k` SVG, 101 batches):** Go `copy(dst, src)` median **4.74 µs** (p95 5.00 µs, 0 allocs/op) vs. Rust `copy_from_slice` median **5.66 µs** (p95 7.11 µs). Because emitting 359 KB of SVG is bounded by memory bandwidth, a suite-wide 100× speedup over Rust v0.3.0 is not physically achievable; instead, Go v1.0.0 matches or outperforms Rust v0.3.0 across all one-shot and `--convert` workloads and renders every retained `Diagram` with **0 allocs/op, 0 B/op**.
-- **Fresh-process CLI-to-file latency & RSS:** On Windows amd64, Go adds ~1.8–2.1 ms of runtime startup (`15.3–16.4 ms` vs. Rust `13.3–15.1 ms`, **0.86×–0.92×**) and higher process working set (~16.7 MiB vs. ~8.2 MiB). For high-volume rendering, embed the `tgw` Go package in-process.
-
-### Rust v0.3.0 vs. Go v1.0.0 (same host, single-threaded, ratio = Rust / Go, >1× means Go faster)
-
-**One-shot (warmed caller-owned output buffer) and retained `Diagram` (reused storage):**
-
-| Workload | SVG bytes | Rust one-shot | Go one-shot (warm) | Ratio | Go allocs (warm) | Go one-shot (fresh) | Rust retained | Go retained | Retained ratio | Go retained allocs |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `clock 10,000 cycles` | 2,075 | 8.3 µs | **2.39 µs** | **3.47×** | 5 (2,032 B) | 2.76 µs | 0.8 µs | **0.46 µs** | **1.74×** | 0 (0 B) |
-| `held 10,000 cycles` | 1,652 | 8.1 µs | **2.81 µs** | **2.88×** | 5 (2,032 B) | 3.12 µs | 0.7 µs | **0.43 µs** | **1.63×** | 0 (0 B) |
-| `bus 1,000 values` | 359,042 | 212.6 µs | **180.12 µs** | **1.18×** | 6 (42,992 B) | 244.26 µs | 129.7 µs | 139.17 µs | 0.93× | 0 (0 B) |
-| `bus 10,000 values, 20 visible` | 7,891 | 74.1 µs | **8.58 µs** | **8.64×** | 7 (3,200 B) | 9.79 µs | 2.6 µs | 2.74 µs | 0.95× | 0 (0 B) |
-| `clock 100,000 cycles` | 2,085 | 82.7 µs | **19.57 µs** | **4.22×** | 5 (2,032 B) | 19.95 µs | 0.72 µs | **0.62 µs** | **1.16×** | 0 (0 B) |
-| `clock 100,000 cycles, node=A` | 2,085 | 478.5 µs | **19.69 µs** | **24.30×** | 8 (2,136 B) | 20.35 µs | 0.76 µs | **0.63 µs** | **1.21×** | 0 (0 B) |
-| `ASM` example | 5,830 | 8.9 µs | **8.88 µs** | **1.00×** | 52 (12,304 B) | 9.30 µs | 1.7 µs | 2.35 µs | 0.72× | 0 (0 B) |
-| `HLS` example | 12,791 | 8.5 µs | 8.58 µs | 0.99× | 59 (9,496 B) | 10.37 µs | 3.1 µs | 4.18 µs | 0.74× | 0 (0 B) |
-| `gate netlist` example | 4,318 | 5.0 µs | **3.89 µs** | **1.29×** | 33 (5,352 B) | 4.70 µs | 0.9 µs | 1.38 µs | 0.65× | 0 (0 B) |
-
-**Canonical formatting (`--convert` / `tgw.ToTGW`):**
-
-| Workload | Output bytes | Rust v0.3.0 | Go v1.0.0 | Ratio | Go allocs |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `clock 10,000 cycles` | 10,012 | 10.43 µs | **2.75 µs** | **3.79×** | 5 (11,936 B) |
-| `held 10,000 cycles` | 10,013 | 13.65 µs | **2.74 µs** | **4.98×** | 5 (11,936 B) |
-| `bus 1,000 values` | 1,012 | 1.88 µs | **0.71 µs** | **2.65×** | 5 (2,848 B) |
-| `bus 10,000 values, 20 visible` | 10,030 | 14.71 µs | **3.96 µs** | **3.71×** | 6 (12,080 B) |
-| `clock 100,000 cycles` | 100,012 | 136.92 µs | **24.27 µs** | **5.64×** | 5 (108,192 B) |
-| `clock 100,000 cycles, node=A` | 100,021 | 138.05 µs | **24.32 µs** | **5.68×** | 5 (108,192 B) |
-| `ASM` example | 163 | 2.45 µs | **1.78 µs** | **1.38×** | 12 (4,096 B) |
-| `HLS` example | 139 | 2.36 µs | **1.98 µs** | **1.19×** | 17 (5,520 B) |
-| `gate netlist` example | 72 | 1.51 µs | **0.98 µs** | **1.54×** | 14 (2,288 B) |
-
-*Note on regressions:* Go is slower than Rust v0.3.0 on retained `ASM`/`HLS`/`GTL` emit (`0.65×–0.74×`), retained `bus_1k`/`bus_10k_vis20` (`0.93×–0.95×`), fresh-process CLI startup (`0.86×–0.92×`), binary size (`3.26×` larger), and process RSS (~2×). The largest wins are on sparse-node long clocks (`clock_100k_nodeA` **24.30×**, computing only requested node origins instead of all 100k symbols), cropped dense buses (`bus_10k_vis20` **8.64×**, fast-skipping offscreen spans), and `--convert` (**1.19×–5.68×**).
-
-Reproduce local Go timing, allocations, and optional Rust byte-parity checks with:
+For repeated renders, keep the parsed `Diagram` and reuse the output buffer. The benchmark harness checks the snapshots and verifies that formatting and reusing a diagram preserve its SVG before measuring latency and allocations.
 
 ```sh
-# Pure Go benchmark harness (no Rust required)
 go run ./examples/long_wave -mode=all
-
-# Go testing benchmarks with allocation counts
 GOMAXPROCS=1 go test -run='^$' -bench='Benchmark(OneShotWarmBuf|OneShotFreshBuf|Retained|Convert|MemcpyCalibration359k)' -benchmem .
-
-# Optional: compare directly against the Rust v0.3.0 reference (commit 222aeec)
-cargo build --locked --release
-go run ./examples/long_wave -mode=all -rust-bin ./target/release/tgw -require-rust
-cargo run --locked --release --example long_wave
 ```
 
 ## Library
@@ -746,8 +700,6 @@ canonical, err := tgw.ToTGW("clk: p...")
 | `tgw.Version`, `tgw.ReportVersion` | `"1.1.0"`, `1` | Renderer release and independent JSON report version. |
 
 `Render`, `RenderInto`, and `ToTGW` accept all four pictures. `RenderOpts` indents the SVG. `RenderThemed` takes `&tgw.Light`, `&tgw.Dark`, or a custom `*tgw.Scheme`. `Render` and `RenderOpts` always write the default light palette. On error (including invalid UTF-8 or a delayed wave layout error after a successful `Parse`), `*out` is cleared to an empty slice. Invalid paths, excessive nesting, non-finite timing, and out-of-range geometry return `*tgw.Error` with a byte `Offset` and `Message`.
-
-> **Migrating from Rust v0.3.0:** `v1.0.0` is a standalone Go module, not a drop-in Rust crate. Every capability of `src/lib.rs` (`render`, `render_into`, `render_opts`, `render_themed`, `to_tgw`, `Diagram::parse`, `scheme::LIGHT`/`DARK`, `text_width`, structured `Error`) maps directly to `package tgw` with byte-identical SVG output. Rust applications that need the original crate can pin tag `v0.3.0` (commit `222aeec`) in `Cargo.toml`.
 
 ### Add the library to a Go application
 
@@ -967,7 +919,7 @@ When reporting a problem, include `tgw --version`, your OS/architecture, the exa
 
 ## Checks
 
-Primary pure-Go checks (no Rust required):
+Run these checks locally from the repository root:
 
 ```sh
 CGO_ENABLED=0 go vet ./...
@@ -989,15 +941,7 @@ go test -fuzz=FuzzDiagram -fuzztime=10s .
 go test -fuzz=FuzzGrammarValid -fuzztime=10s .
 ```
 
-### Reproducing the Rust v0.3.0 reference (`222aeec`)
-
-The Rust v0.3.0 source (`src/`, `Cargo.toml`, `Cargo.lock`, `tests/*.rs`, `examples/long_wave.rs`) is kept intact in this repository so differential parity and Rust-vs-Go benchmark comparisons remain reproducible (or check out tag `v0.3.0` / commit `222aeec` directly):
-
-```sh
-cargo test --locked
-cargo build --locked --release
-go test -v -run "TestDifferentialAgainstRustReference|TestBenchmarkWorkloadsParity" .
-```
+### Fixtures and browser checks
 
 `tests/fixtures` holds all 71 `.tgw` fixtures and 19 SVG snapshots (plus the 4 examples in `examples/`). The original timing diagrams must render the same picture under CRLF and leading UTF-8 BOM. Further snapshots cover the wave alphabet, fractional ticks, period and phase, markup, Unicode, a cropped bus, SVG paths, an empty diagram, and nested groups. `tests/fixtures/asm/`, `tests/fixtures/hls/`, and `tests/fixtures/gtl/` hold one edge case per file, plus `tests/fixtures/asm.tgw`, `tests/fixtures/hls.tgw`, and `tests/fixtures/gtl.tgw`.
 

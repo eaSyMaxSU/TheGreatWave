@@ -15,23 +15,6 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave/internal/guide"
 )
 
-func findRustRefBin(repoRoot string) string {
-	if env := os.Getenv("TGW_RUST_REF"); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env
-		}
-	}
-	exe := "tgw"
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
-	cand := filepath.Join(repoRoot, "target", "release", exe)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return ""
-}
-
 func buildGoCLI(t *testing.T) string {
 	t.Helper()
 	exeName := "tgw"
@@ -78,13 +61,12 @@ func runCLI(t *testing.T, bin string, dir string, stdin []byte, args ...string) 
 	return outBuf.String(), errBuf.String(), exitCode
 }
 
-func TestSubprocessCLIAndRustParity(t *testing.T) {
+func TestSubprocessCLI(t *testing.T) {
 	goBin := buildGoCLI(t)
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("abs repoRoot: %v", err)
 	}
-	refBin := findRustRefBin(repoRoot)
 
 	// Check --version and -v against tgw.Version.
 	for _, flag := range []string{"--version", "-v"} {
@@ -103,12 +85,6 @@ func TestSubprocessCLIAndRustParity(t *testing.T) {
 		}
 		if !strings.Contains(goHelp, guide.Examples) {
 			t.Fatalf("%s missing shared diagram examples", flag)
-		}
-		if refBin != "" {
-			refHelp, refHelpErr, refHelpCode := runCLI(t, refBin, repoRoot, nil, flag)
-			if !strings.HasPrefix(goHelp, refHelp) || goHelpErr != refHelpErr || goHelpCode != refHelpCode {
-				t.Fatalf("%s mismatch:\ngo: (%d, %q)\nref: (%d, %q)", flag, goHelpCode, goHelp, refHelpCode, refHelp)
-			}
 		}
 	}
 
@@ -137,13 +113,6 @@ func TestSubprocessCLIAndRustParity(t *testing.T) {
 			if goCode != 0 || goErr != "" || !strings.HasSuffix(goOut, "\n") {
 				t.Fatalf("go CLI failed for %v: code=%d err=%q", args, goCode, goErr)
 			}
-			if refBin != "" {
-				refOut, refErr, refCode := runCLI(t, refBin, repoRoot, nil, args...)
-				if goCode != refCode || goErr != refErr || goOut != refOut {
-					t.Fatalf("CLI mismatch for %v:\ngo: code=%d err=%q len=%d\nref: code=%d err=%q len=%d",
-						args, goCode, goErr, len(goOut), refCode, refErr, len(refOut))
-				}
-			}
 		}
 	}
 
@@ -161,15 +130,9 @@ func TestSubprocessCLIAndRustParity(t *testing.T) {
 		if goCode != 0 || goErr != "" || !strings.HasSuffix(goOut, "\n") {
 			t.Fatalf("stdin %v failed: code=%d err=%q", args, goCode, goErr)
 		}
-		if refBin != "" {
-			refOut, refErr, refCode := runCLI(t, refBin, repoRoot, stdinSrc, args...)
-			if goOut != refOut || goErr != refErr || goCode != refCode {
-				t.Fatalf("stdin %v mismatch: go=(%d,%q) ref=(%d,%q)", args, goCode, goErr, refCode, refErr)
-			}
-		}
 	}
 
-	// Flag error parity against Rust ref.
+	// Flag errors go to stderr without emitting a diagram.
 	errCases := [][]string{
 		{"a", "b"},
 		{"a", "-i", "b"},
@@ -191,13 +154,6 @@ func TestSubprocessCLIAndRustParity(t *testing.T) {
 		goOut, goErr, goCode := runCLI(t, goBin, repoRoot, nil, args...)
 		if goCode != 1 || goOut != "" || !strings.HasPrefix(goErr, "tgw: ") {
 			t.Fatalf("expected error for %v, got code=%d out=%q err=%q", args, goCode, goOut, goErr)
-		}
-		if refBin != "" {
-			refOut, refErr, refCode := runCLI(t, refBin, repoRoot, nil, args...)
-			if goCode != refCode || goOut != refOut || goErr != refErr {
-				t.Fatalf("err args %v mismatch:\ngo:  (%d, %q, %q)\nref: (%d, %q, %q)",
-					args, goCode, goOut, goErr, refCode, refOut, refErr)
-			}
 		}
 	}
 }
@@ -324,11 +280,6 @@ func TestSubprocessBrokenPipeExitsZero(t *testing.T) {
 
 func TestSubprocessSafetyInvalidUTF8AliasesSymlinksHardlinksAndConvert(t *testing.T) {
 	goBin := buildGoCLI(t)
-	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatalf("abs repoRoot: %v", err)
-	}
-	refBin := findRustRefBin(repoRoot)
 	tmp := t.TempDir()
 
 	// Invalid UTF-8 rejected for both file and stdin.
@@ -341,21 +292,9 @@ func TestSubprocessSafetyInvalidUTF8AliasesSymlinksHardlinksAndConvert(t *testin
 	if code != 1 || !strings.Contains(errOut, "stream did not contain valid UTF-8") {
 		t.Fatalf("expected UTF-8 file error, got code=%d err=%q", code, errOut)
 	}
-	if refBin != "" {
-		_, refErr, refCode := runCLI(t, refBin, tmp, nil, badFile)
-		if code != refCode || errOut != refErr {
-			t.Fatalf("UTF-8 file error mismatch: go=%q ref=%q", errOut, refErr)
-		}
-	}
 	_, errOut, code = runCLI(t, goBin, tmp, badBytes)
 	if code != 1 || !strings.Contains(errOut, "stdin: stream did not contain valid UTF-8") {
 		t.Fatalf("expected UTF-8 stdin error, got code=%d err=%q", code, errOut)
-	}
-	if refBin != "" {
-		_, refErr, refCode := runCLI(t, refBin, tmp, badBytes)
-		if code != refCode || errOut != refErr {
-			t.Fatalf("UTF-8 stdin error mismatch: go=%q ref=%q", errOut, refErr)
-		}
 	}
 
 	// Diagnostics: BOM, Unicode, tabs, control chars, CRLF, and long lines.
@@ -377,12 +316,6 @@ func TestSubprocessSafetyInvalidUTF8AliasesSymlinksHardlinksAndConvert(t *testin
 		_, goDiag, goCode := runCLI(t, goBin, tmp, nil, tc.name)
 		if goCode != 1 || !strings.Contains(goDiag, tc.needle) {
 			t.Fatalf("%s: expected %q, got code=%d err=%q", tc.name, tc.needle, goCode, goDiag)
-		}
-		if refBin != "" {
-			_, refDiag, refCode := runCLI(t, refBin, tmp, nil, tc.name)
-			if goCode != refCode || goDiag != refDiag {
-				t.Fatalf("%s diagnostic mismatch:\ngo:  %q\nref: %q", tc.name, goDiag, refDiag)
-			}
 		}
 	}
 
@@ -413,12 +346,6 @@ func TestSubprocessSafetyInvalidUTF8AliasesSymlinksHardlinksAndConvert(t *testin
 		_, errOut, code = runCLI(t, goBin, tmp, nil, "wave.tgw", "-o", outAlias)
 		if code != 1 || !strings.Contains(errOut, "the output would overwrite the diagram") {
 			t.Fatalf("expected overwrite rejection for %q, got code=%d err=%q", outAlias, code, errOut)
-		}
-		if refBin != "" {
-			_, refErr, refCode := runCLI(t, refBin, tmp, nil, "wave.tgw", "-o", outAlias)
-			if code != refCode || errOut != refErr {
-				t.Fatalf("overwrite rejection mismatch for %q:\ngo:  %q\nref: %q", outAlias, errOut, refErr)
-			}
 		}
 		after, err := os.ReadFile(srcFile)
 		if err != nil || string(after) != srcContent {
@@ -466,11 +393,5 @@ func TestSubprocessSafetyInvalidUTF8AliasesSymlinksHardlinksAndConvert(t *testin
 	dashOut, errOut, code := runCLI(t, goBin, tmp, nil, "--", "-dash.tgw")
 	if code != 0 || errOut != "" || !strings.HasSuffix(dashOut, "</svg>\n") {
 		t.Fatalf("'-- -dash.tgw' failed: code=%d err=%q", code, errOut)
-	}
-	if refBin != "" {
-		refOut, refErr, refCode := runCLI(t, refBin, tmp, nil, "--", "-dash.tgw")
-		if code != refCode || errOut != refErr || dashOut != refOut {
-			t.Fatalf("'-- -dash.tgw' mismatch with ref bin")
-		}
 	}
 }

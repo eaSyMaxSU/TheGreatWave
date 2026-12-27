@@ -140,7 +140,7 @@ func TestNumberValidation(t *testing.T) {
 	if _, err := Number("1e308", 0, -math.MaxFloat64, math.MaxFloat64); err != nil {
 		t.Fatalf("expected 1e308 valid, got %v", err)
 	}
-	// Subnormal underflow matches Rust f64::from_str (returns 0.0, not error).
+	// Subnormal underflow rounds to zero without an error.
 	if v, err := Number("1e-500", 0, -1, 1); err != nil || v != 0 {
 		t.Fatalf("Number(1e-500) = (%v, %v), want (0, nil)", v, err)
 	}
@@ -150,7 +150,7 @@ func TestNumberValidation(t *testing.T) {
 	if _, err := Number("1e500", 0, -math.MaxFloat64, math.MaxFloat64); err == nil {
 		t.Fatalf("expected overflow 1e500 to fail")
 	}
-	// Range error message must use decimal (not scientific) notation matching Rust Display.
+	// Range errors use decimal notation.
 	if _, err := Number("bad", 0, -1e15, 1e15); err == nil ||
 		err.Message != "expected a finite number between -1000000000000000 and 1000000000000000" {
 		t.Fatalf("unexpected 1e15 range error: %v", err)
@@ -162,7 +162,7 @@ func TestNumberValidation(t *testing.T) {
 }
 
 func TestTokensVerticalTabAndUnescapedQuotedZeroAlloc(t *testing.T) {
-	// Rust u8::is_ascii_whitespace excludes \v (0x0B), so a\vb stays one token.
+	// A vertical tab does not separate tokens.
 	toks, err := Tokens("a\vb \"plain\" \"esc\\n\"", 0)
 	if err != nil {
 		t.Fatalf("Tokens err: %v", err)
@@ -225,11 +225,11 @@ func TestParseEdgeLiteralReplacementCharAndNodeSlotsDebugQuote(t *testing.T) {
 	if err != nil || edge.From != "\ufffd" || edge.Shape != "" || edge.To != "a" {
 		t.Fatalf("ParseEdge(\\ufffda) = (%+v, %v)", edge, err)
 	}
-	// Invalid node name with control chars uses Rust Debug escaping (\0, \u{7}).
+	// Escape control characters in invalid node names.
 	if _, serr := NodeSlots("[\x00]"); serr == nil || !strings.Contains(serr.Message, `"\0"`) {
-		t.Fatalf("expected Rust \\0 debug format, got %+v", serr)
+		t.Fatalf("expected \\0 escape, got %+v", serr)
 	}
 	if _, serr := NodeSlots("[\x07]"); serr == nil || !strings.Contains(serr.Message, `"\u{7}"`) {
-		t.Fatalf("expected Rust \\u{7} debug format, got %+v", serr)
+		t.Fatalf("expected \\u{7} escape, got %+v", serr)
 	}
 }

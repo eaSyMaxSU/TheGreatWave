@@ -60,35 +60,9 @@ func benchmarkWorkloads(tb testing.TB) []benchWorkload {
 	}
 }
 
-func findRustReferenceBin() string {
-	if env := os.Getenv("TGW_RUST_BIN"); env != "" {
-		return env
-	}
-	name := "tgw"
-	if runtime.GOOS == "windows" {
-		name = "tgw.exe"
-	}
-	cand := filepath.Join("target", "release", name)
-	if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-		return cand
-	}
-	return ""
-}
-
-func runCLIWithStdin(bin, input string, args ...string) ([]byte, error) {
-	cmd := exec.Command(bin, args...)
-	cmd.Stdin = strings.NewReader(input)
-	return cmd.Output()
-}
-
-// TestBenchmarkWorkloadsParity verifies all benchmark workloads outside any
-// timed region: internal API consistency, checked-in snapshots, handoff §2
-// 100k clock node invariance, and byte-for-byte Rust parity when the pinned
-// Rust reference binary is present (or TGW_RUST_BIN is set).
+// Check API agreement, SVG snapshots and clock node invariance outside timed runs.
 func TestBenchmarkWorkloadsParity(t *testing.T) {
 	wls := benchmarkWorkloads(t)
-	rustBin := findRustReferenceBin()
-	requireRust := os.Getenv("TGW_RUST_BIN") != ""
 
 	var clock100kSVG []byte
 	for _, wl := range wls {
@@ -162,28 +136,6 @@ func TestBenchmarkWorkloadsParity(t *testing.T) {
 					t.Fatalf("clock_100k_nodeA SVG bytes = %d, want 2085", len(warmBuf))
 				}
 			}
-
-			if rustBin != "" {
-				rustSVG, err := runCLIWithStdin(rustBin, wl.source)
-				if err != nil {
-					if requireRust {
-						t.Fatalf("run rust bin %s: %v", rustBin, err)
-					}
-					t.Skipf("rust reference bin %s failed: %v", rustBin, err)
-				}
-				// CLI writes a trailing newline to stdout; strip a single trailing '\n'.
-				rustSVGTrim := bytes.TrimSuffix(rustSVG, []byte("\n"))
-				if !bytes.Equal(warmBuf, rustSVGTrim) {
-					t.Fatalf("Go SVG (%d bytes) != Rust reference SVG (%d bytes)", len(warmBuf), len(rustSVGTrim))
-				}
-				rustConv, err := runCLIWithStdin(rustBin, wl.source, "--convert")
-				if err != nil {
-					t.Fatalf("run rust --convert: %v", err)
-				}
-				if string(rustConv) != conv {
-					t.Fatalf("Go ToTGW (%d bytes) != Rust --convert (%d bytes)", len(conv), len(rustConv))
-				}
-			}
 		})
 	}
 }
@@ -195,8 +147,7 @@ func touchBuf(b []byte) {
 	benchSinkLen += len(b)
 }
 
-// BenchmarkOneShotWarmBuf scores one-shot source -> complete caller-owned SVG
-// into a warmed caller-owned buffer (exact buffer-policy match to examples/long_wave.rs).
+// BenchmarkOneShotWarmBuf measures parsing and rendering into a warmed buffer.
 func BenchmarkOneShotWarmBuf(b *testing.B) {
 	for _, wl := range benchmarkWorkloads(b) {
 		b.Run(wl.name, func(b *testing.B) {

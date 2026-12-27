@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,7 +65,7 @@ func renderASMMust(t *testing.T, source string, indent uint8, s *scheme.Scheme) 
 	return svg
 }
 
-// --- Tests ported from src/asm.rs ---
+// Parsing and formatting.
 
 func TestCanonicalFormIsStable(t *testing.T) {
 	chart, err := Parse(handshakeSource)
@@ -209,7 +207,7 @@ func TestCapsAreErrors(t *testing.T) {
 	}
 }
 
-// --- Tests ported from src/asm_layout.rs ---
+// Layout.
 
 func TestSpineLinkIsAStraightArrowIntoTheNextState(t *testing.T) {
 	chart, err := Parse("@asm\na:\n  > b\nb:\n")
@@ -361,7 +359,7 @@ send:
 	}
 }
 
-// --- Tests ported from src/asm_emit.rs ---
+// SVG emission.
 
 func TestGeometryStaysOnIntegersAndJoinsTheNextState(t *testing.T) {
 	source := `@asm
@@ -410,7 +408,7 @@ func TestSegmentsJoinIntoWiresThatEndAtArrows(t *testing.T) {
 	}
 }
 
-// --- Tests ported from tests/render.rs ---
+// Rendering and round trips.
 
 func TestASMChartRoundTripsAndStaysOnThePixelGrid(t *testing.T) {
 	root := repoRoot(t)
@@ -709,23 +707,6 @@ func TestUnicodeWidthsAndLayout(t *testing.T) {
 	assertWellFormedSVG(t, "unicode-extra", s)
 }
 
-func findRustBinary(root string) string {
-	if env := os.Getenv("TGW_RUST_REF"); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env
-		}
-	}
-	name := "tgw"
-	if runtime.GOOS == "windows" {
-		name = "tgw.exe"
-	}
-	cand := filepath.Join(root, "target", "release", name)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return ""
-}
-
 func TestCheckedInGoldenParity(t *testing.T) {
 	root := repoRoot(t)
 	goldens := []struct {
@@ -750,99 +731,6 @@ func TestCheckedInGoldenParity(t *testing.T) {
 			got := []byte(renderASMMust(t, string(src), 0, &scheme.Light))
 			if !bytes.Equal(got, want) {
 				t.Fatalf("golden SVG mismatch for %s:\n%s", g.name, diffSummary(want, got))
-			}
-		})
-	}
-}
-
-func TestParityAgainstRustReference(t *testing.T) {
-	root := repoRoot(t)
-	rustBin := findRustBinary(root)
-	if rustBin == "" {
-		t.Skip("Rust reference binary not built (set TGW_RUST_REF or run cargo build --release)")
-	}
-
-	type target struct {
-		name string
-		tgw  string
-	}
-	targets := []target{
-		{name: "fixtures/asm", tgw: filepath.Join(root, "tests", "fixtures", "asm.tgw")},
-		{name: "examples/asm", tgw: filepath.Join(root, "examples", "asm.tgw")},
-	}
-
-	asmDir := filepath.Join(root, "tests", "fixtures", "asm")
-	entries, err := os.ReadDir(asmDir)
-	if err != nil {
-		t.Fatalf("readdir %s: %v", asmDir, err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tgw") {
-			continue
-		}
-		stem := strings.TrimSuffix(entry.Name(), ".tgw")
-		targets = append(targets, target{
-			name: "fixtures/asm/" + stem,
-			tgw:  filepath.Join(asmDir, entry.Name()),
-		})
-	}
-
-	if len(targets) < 22 {
-		t.Fatalf("expected >= 22 ASM parity targets, got %d", len(targets))
-	}
-
-	tmpDir := t.TempDir()
-	for _, tc := range targets {
-		t.Run(tc.name, func(t *testing.T) {
-			srcBytes, err := os.ReadFile(tc.tgw)
-			if err != nil {
-				t.Fatalf("read %s: %v", tc.tgw, err)
-			}
-			chart, perr := Parse(string(srcBytes))
-			if perr != nil {
-				t.Fatalf("Parse(%s): %v", tc.tgw, perr)
-			}
-			scene := ComputeLayout(chart)
-
-			runRust := func(args ...string) []byte {
-				outPath := filepath.Join(tmpDir, "out.tmp")
-				allArgs := append(append([]string{}, args...), tc.tgw, "-o", outPath)
-				cmd := exec.Command(rustBin, allArgs...)
-				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("rust %v failed: %v\n%s", allArgs, err, out)
-				}
-				b, err := os.ReadFile(outPath)
-				if err != nil {
-					t.Fatalf("read rust output: %v", err)
-				}
-				return b
-			}
-
-			// 1. Compact SVG (minus CLI trailing '\n').
-			gotSVG, werr := Write(chart, scene, nil, 0, &scheme.Light)
-			if werr != nil {
-				t.Fatalf("Write(indent=0): %v", werr)
-			}
-			wantSVG := bytes.TrimSuffix(runRust(), []byte("\n"))
-			if !bytes.Equal(gotSVG, wantSVG) {
-				t.Fatalf("SVG mismatch for %s:\n%s", tc.name, diffSummary(wantSVG, gotSVG))
-			}
-
-			// 2. Indented SVG (indent=2).
-			gotIndent2, werr := Write(chart, scene, nil, 2, &scheme.Light)
-			if werr != nil {
-				t.Fatalf("Write(indent=2): %v", werr)
-			}
-			wantIndent2 := runRust("--indent", "2")
-			if !bytes.Equal(gotIndent2, wantIndent2) {
-				t.Fatalf("indent2 SVG mismatch for %s:\n%s", tc.name, diffSummary(wantIndent2, gotIndent2))
-			}
-
-			// 3. Canonical .tgw conversion.
-			gotConvert := []byte(Format(chart))
-			wantConvert := runRust("--convert")
-			if !bytes.Equal(gotConvert, wantConvert) {
-				t.Fatalf("convert.tgw mismatch for %s:\ngot:\n%s\nwant:\n%s", tc.name, gotConvert, wantConvert)
 			}
 		})
 	}

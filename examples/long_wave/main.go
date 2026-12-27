@@ -65,28 +65,6 @@ func readExample(dir, name string) string {
 	return string(data)
 }
 
-func findRustBin(explicit string) string {
-	if explicit != "" {
-		return explicit
-	}
-	if env := os.Getenv("TGW_RUST_BIN"); env != "" {
-		return env
-	}
-	name := "tgw"
-	if runtime.GOOS == "windows" {
-		name = "tgw.exe"
-	}
-	for _, cand := range []string{
-		filepath.Join("target", "release", name),
-		filepath.Join("..", "..", "target", "release", name),
-	} {
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			return cand
-		}
-	}
-	return ""
-}
-
 func buildWorkloads(exDir string) []workload {
 	clock10k := "p" + strings.Repeat(".", 9_999)
 	held10k := "1" + strings.Repeat(".", 9_999)
@@ -133,15 +111,8 @@ func detectClockGranularity() time.Duration {
 	return minDelta
 }
 
-func runCLIStdin(bin, input string, args ...string) ([]byte, error) {
-	cmd := exec.Command(bin, args...)
-	cmd.Stdin = strings.NewReader(input)
-	return cmd.Output()
-}
-
-func verifyWorkloads(wls []workload, exDir, rustBin string, requireRust bool) (map[string][]byte, bool) {
+func verifyWorkloads(wls []workload, exDir string) map[string][]byte {
 	expectedSVGs := make(map[string][]byte, len(wls))
-	rustChecked := false
 
 	for _, wl := range wls {
 		oneShotStr, err := tgw.Render(wl.source)
@@ -201,32 +172,6 @@ func verifyWorkloads(wls []workload, exDir, rustBin string, requireRust bool) (m
 			}
 		}
 
-		if rustBin != "" {
-			rustOut, err := runCLIStdin(rustBin, wl.source)
-			if err != nil {
-				if requireRust {
-					fmt.Fprintf(os.Stderr, "%s rust bin %s failed: %v\n", wl.id, rustBin, err)
-					os.Exit(1)
-				}
-			} else {
-				rustTrim := bytes.TrimSuffix(rustOut, []byte("\n"))
-				if !bytes.Equal(warmBuf, rustTrim) {
-					fmt.Fprintf(os.Stderr, "%s Go SVG (%d B) != Rust SVG (%d B)\n", wl.id, len(warmBuf), len(rustTrim))
-					os.Exit(1)
-				}
-				rustConv, err := runCLIStdin(rustBin, wl.source, "--convert")
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "%s rust --convert failed: %v\n", wl.id, err)
-					os.Exit(1)
-				}
-				if string(rustConv) != conv {
-					fmt.Fprintf(os.Stderr, "%s Go ToTGW (%d B) != Rust --convert (%d B)\n", wl.id, len(conv), len(rustConv))
-					os.Exit(1)
-				}
-				rustChecked = true
-			}
-		}
-
 		expectedSVGs[wl.id] = append([]byte(nil), warmBuf...)
 	}
 
@@ -247,7 +192,7 @@ func verifyWorkloads(wls []workload, exDir, rustBin string, requireRust bool) (m
 		os.Exit(1)
 	}
 
-	return expectedSVGs, rustChecked
+	return expectedSVGs
 }
 
 func chooseBatch(minBatchDur time.Duration, minBatch int, fn func() int) int {
@@ -388,10 +333,8 @@ func main() {
 	filterFlag := flag.String("filter", "", "optional substring filter on workload id or name")
 	samplesFlag := flag.Int("samples", 31, "number of timed batches per workload row")
 	batchMSFlag := flag.Int("batch-ms", 10, "minimum target duration per batch in ms")
-	procsFlag := flag.Int("procs", 1, "GOMAXPROCS (1 matches single-threaded Rust)")
-	rustBinFlag := flag.String("rust-bin", "", "path to Rust reference tgw binary for byte-equivalence verification")
+	procsFlag := flag.Int("procs", 1, "GOMAXPROCS for the benchmark process")
 	goBinFlag := flag.String("go-bin", "", "path to compiled Go tgw CLI binary for fresh-process cli mode")
-	requireRustFlag := flag.Bool("require-rust", false, "fail if Rust reference binary is unavailable")
 	jsonFlag := flag.Bool("json", false, "emit JSON lines instead of formatted table")
 	flag.Parse()
 
@@ -409,13 +352,7 @@ func main() {
 
 	exDir := locateExamplesDir()
 	allWorkloads := buildWorkloads(exDir)
-	rustBin := findRustBin(*rustBinFlag)
-	if *requireRustFlag && rustBin == "" {
-		fmt.Fprintln(os.Stderr, "-require-rust set but Rust reference binary not found")
-		os.Exit(1)
-	}
-
-	expectedSVGs, rustVerified := verifyWorkloads(allWorkloads, exDir, rustBin, *requireRustFlag)
+	expectedSVGs := verifyWorkloads(allWorkloads, exDir)
 
 	wantMode := func(m string) bool {
 		switch *modeFlag {
@@ -452,14 +389,13 @@ func main() {
 
 	if !*jsonFlag {
 		fmt.Printf(
-			"Go tgw benchmark harness (%s, %s/%s, GOMAXPROCS=%d, timer tick ~%d us, batch >= %v, rust-parity=%v)\n",
+			"Go tgw benchmark harness (%s, %s/%s, GOMAXPROCS=%d, timer tick ~%d us, batch >= %v)\n",
 			runtime.Version(),
 			runtime.GOOS,
 			runtime.GOARCH,
 			runtime.GOMAXPROCS(0),
 			tick.Microseconds(),
 			minBatchDur,
-			rustVerified,
 		)
 	}
 

@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,23 +14,6 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
 	"github.com/eaSyMaxSU/TheGreatWave/scheme"
 )
-
-func findRustBinary(root string) string {
-	if env := os.Getenv("TGW_RUST_REF"); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env
-		}
-	}
-	name := "tgw"
-	if runtime.GOOS == "windows" {
-		name = "tgw.exe"
-	}
-	cand := filepath.Join(root, "target", "release", name)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return ""
-}
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -396,10 +377,9 @@ func TestGTLEdgeCasesRenderAndRoundTrip(t *testing.T) {
 	}
 }
 
-func TestReferenceOutputParity(t *testing.T) {
+func TestExampleSnapshot(t *testing.T) {
 	root := repoRoot(t)
 
-	// Always verify committed examples/gtl.svg byte-for-byte.
 	exSrc, err := os.ReadFile(filepath.Join(root, "examples", "gtl.tgw"))
 	if err != nil {
 		t.Fatalf("read examples/gtl.tgw: %v", err)
@@ -415,84 +395,6 @@ func TestReferenceOutputParity(t *testing.T) {
 	}
 	if !bytes.Equal(exGot, exWant) {
 		t.Fatalf("examples/gtl.svg mismatch (got %d bytes, want %d bytes)", len(exGot), len(exWant))
-	}
-
-	rustBin := findRustBinary(root)
-	if rustBin == "" {
-		t.Skip("Rust reference binary not built (set TGW_RUST_REF or run cargo build --release)")
-	}
-
-	relInputs := []string{
-		filepath.Join("examples", "gtl.tgw"),
-		filepath.Join("tests", "fixtures", "gtl.tgw"),
-	}
-	gtlDir := filepath.Join(root, "tests", "fixtures", "gtl")
-	entries, err := os.ReadDir(gtlDir)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
-	}
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".tgw") {
-			relInputs = append(relInputs, filepath.Join("tests", "fixtures", "gtl", e.Name()))
-		}
-	}
-	sort.Strings(relInputs)
-
-	tmpDir := t.TempDir()
-	for _, rel := range relInputs {
-		t.Run(filepath.ToSlash(rel), func(t *testing.T) {
-			srcPath := filepath.Join(root, rel)
-			srcBytes, err := os.ReadFile(srcPath)
-			if err != nil {
-				t.Fatalf("read %s: %v", rel, err)
-			}
-			net, perr := Parse(string(srcBytes))
-			if perr != nil {
-				t.Fatalf("%s: Parse: %v", rel, perr)
-			}
-			scene := ComputeLayout(net)
-
-			runRust := func(args ...string) []byte {
-				outPath := filepath.Join(tmpDir, "out.tmp")
-				allArgs := append(append([]string{}, args...), srcPath, "-o", outPath)
-				cmd := exec.Command(rustBin, allArgs...)
-				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("rust %v failed: %v\n%s", allArgs, err, out)
-				}
-				b, err := os.ReadFile(outPath)
-				if err != nil {
-					t.Fatalf("read rust output: %v", err)
-				}
-				return b
-			}
-
-			// 1. Compact SVG (CLI appends '\n').
-			gotSVG, werr := Write(net, scene, nil, 0, &scheme.Light)
-			if werr != nil {
-				t.Fatalf("%s: Write(0): %v", rel, werr)
-			}
-			wantSVG := bytes.TrimSuffix(runRust(), []byte("\n"))
-			if !bytes.Equal(gotSVG, wantSVG) {
-				t.Fatalf("%s compact SVG mismatch (got %d, want %d)", rel, len(gotSVG), len(wantSVG))
-			}
-
-			// 2. Indented SVG (indent=2).
-			gotIndent, werr := Write(net, scene, nil, 2, &scheme.Light)
-			if werr != nil {
-				t.Fatalf("%s: Write(2): %v", rel, werr)
-			}
-			wantIndent := runRust("--indent", "2")
-			if !bytes.Equal(gotIndent, wantIndent) {
-				t.Fatalf("%s indent2 SVG mismatch (got %d, want %d)", rel, len(gotIndent), len(wantIndent))
-			}
-
-			// 3. Canonical .tgw (--convert).
-			gotConv := Format(net)
-			wantConv := string(runRust("--convert"))
-			if gotConv != wantConv {
-				t.Fatalf("%s convert.tgw mismatch:\ngot:\n%q\nwant:\n%q", rel, gotConv, wantConv)
-			}
-		})
 	}
 }
 
@@ -536,7 +438,6 @@ func TestNilSafetyAndRetainedZeroAllocs(t *testing.T) {
 }
 
 func TestGTLBoundaryAndIndentedHeader(t *testing.T) {
-	// Indented @gtl header is valid in Rust gtl.rs.
 	if _, err := Parse("  @gtl\n  not a -> y\n"); err != nil {
 		t.Fatalf("indented @gtl should succeed: %v", err)
 	}

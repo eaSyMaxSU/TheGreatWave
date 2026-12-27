@@ -18,7 +18,7 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave/scheme"
 )
 
-// Version is the Go port version reported by the tgw CLI and library.
+// Version is the release version reported by the CLI, library and MCP server.
 const Version = "1.1.0"
 
 // Error is a structured parse or render error with a byte offset into the input source.

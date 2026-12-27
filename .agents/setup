@@ -1,32 +1,32 @@
 #!/usr/bin/env bash
-# Orb setup for The Great Wave. Runs once for a fresh orb; must be idempotent
-# and fast on a warm filesystem. See https://ampcode.com/docs/orbs.
-#
-# The repo is a zero-dependency pure Rust crate pinned by rust-toolchain.toml
-# (with clippy and rustfmt).
 set -euo pipefail
 
-export PATH="$HOME/.cargo/bin:$PATH"
 started=$SECONDS
 step() { printf '\n=== %s (at %ss) ===\n' "$*" "$((SECONDS - started))"; }
 
-# Rustup with the pinned toolchain. The installer gets no default toolchain so
-# the version comes only from rust-toolchain.toml in the repository.
-if [ -x "$HOME/.cargo/bin/rustup" ]; then
-  step "rustup already installed"
-else
-  step "installing rustup"
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-    sh -s -- -y --profile minimal --default-toolchain none
+# The Linux amd64 orb needs the toolchain pinned in go.mod.
+version=1.27.4
+dest="$HOME/.local/share/tgw-go$version"
+if [[ ! -x "$dest/go/bin/go" ]]; then
+  step "install Go $version"
+  mkdir -p "$HOME/.local/share"
+  tmp=$(mktemp -d "$HOME/.local/share/tgw-install.XXXXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  curl --compressed -fsSL --retry 3 "https://go.dev/dl/go$version.linux-amd64.tar.gz" -o "$tmp/go.tar.gz"
+  echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  $tmp/go.tar.gz" | sha256sum -c -
+  tar -xzf "$tmp/go.tar.gz" -C "$tmp"
+  mkdir -p "$dest"
+  mv "$tmp/go" "$dest/"
 fi
 
-# Running any rustup command inside the repository installs the pinned
-# toolchain and components; it exits quickly when they are already present.
-step "rust toolchain"
-rustup toolchain install
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$dest/go/bin/go" "$HOME/.local/bin/go"
+ln -sfn "$dest/go/bin/gofmt" "$HOME/.local/bin/gofmt"
+export PATH="$HOME/.local/bin:$PATH"
+go version
 
-# Warm the build so a fresh orb can compile, test, and lint immediately.
-step "cargo build --tests"
-cargo build --tests
+step "warm Go build cache"
+go build ./...
+go -C mcp build -o /dev/null ./cmd/tgw-mcp
 
 step "setup complete in $((SECONDS - started))s"

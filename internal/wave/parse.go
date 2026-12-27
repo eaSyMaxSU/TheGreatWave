@@ -682,7 +682,7 @@ func parseLaneOptions(lane *scan.Lane, rest, line string, at, restAt int) *errs.
 		val := strings.TrimRightFunc(valLeft, unicode.IsSpace)
 		valAt := optionAt + eq + 1 + (len(valPart) - len(valLeft))
 		if len(val) == 0 && len(valPart) == 0 {
-			// Match Rust byte_at: empty slice at end of option.
+			// Point to the end of the option when the value is missing.
 			valAt = optionAt + len(option)
 		}
 
@@ -699,10 +699,10 @@ func parseLaneOptions(lane *scan.Lane, rest, line string, at, restAt int) *errs.
 		case "under":
 			bit = 16
 		default:
-			return errs.Errorf(keyAt, "unknown lane option %s", rustDebugStr(key))
+			return errs.Errorf(keyAt, "unknown lane option %s", quoteDiagnosticString(key))
 		}
 		if seen&bit != 0 {
-			return errs.Errorf(keyAt, "duplicate lane option %s", rustDebugStr(key))
+			return errs.Errorf(keyAt, "duplicate lane option %s", quoteDiagnosticString(key))
 		}
 		seen |= bit
 
@@ -891,28 +891,28 @@ func waveSymErr(full string, i, waveAt int, quoted bool) *errs.Error {
 	if quoted {
 		offset = waveAt
 	}
-	return errs.Errorf(offset, "unknown wave symbol %s; expected %s", rustDebugRune(c), waveSymbols).With("wave.invalid_symbol", "Use a listed wave symbol. Put bus labels after =>.")
+	return errs.Errorf(offset, "unknown wave symbol %s; expected %s", quoteDiagnosticRune(c), waveSymbols).With("wave.invalid_symbol", "Use a listed wave symbol. Put bus labels after =>.")
 }
 
-func rustDebugRune(r rune) string {
+func quoteDiagnosticRune(r rune) string {
 	var b strings.Builder
 	b.WriteByte('\'')
-	writeRustDebugRune(&b, r, true)
+	writeDiagnosticRune(&b, r, true)
 	b.WriteByte('\'')
 	return b.String()
 }
 
-func rustDebugStr(s string) string {
+func quoteDiagnosticString(s string) string {
 	var b strings.Builder
 	b.WriteByte('"')
 	for _, r := range s {
-		writeRustDebugRune(&b, r, false)
+		writeDiagnosticRune(&b, r, false)
 	}
 	b.WriteByte('"')
 	return b.String()
 }
 
-func writeRustDebugRune(b *strings.Builder, r rune, singleQuote bool) {
+func writeDiagnosticRune(b *strings.Builder, r rune, singleQuote bool) {
 	switch r {
 	case '\t':
 		b.WriteString(`\t`)

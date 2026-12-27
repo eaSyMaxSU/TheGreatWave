@@ -778,7 +778,7 @@ func showNodeLabel(name string) bool {
 }
 
 func isUnicodeUpper(r rune) bool {
-	// Match Rust char::is_uppercase (Unicode Uppercase property = Lu | Other_Uppercase).
+	// Unicode Uppercase includes Lu and Other_Uppercase.
 	if r < 0x80 {
 		return r >= 'A' && r <= 'Z'
 	}
@@ -789,7 +789,7 @@ func laneLabel(name string) string {
 	if strings.TrimSpace(name) == "" {
 		return "unnamed"
 	}
-	return rustDebugStr(name)
+	return quoteDiagnosticString(name)
 }
 
 func edgeSentence(edge *scan.Edge) string {
@@ -1165,7 +1165,7 @@ func fitsI128(v *big.Int) bool {
 
 // tickFilter returns the first integral index and repetition interval satisfying
 // (index + offset) % every == 0. Fractional `every` values use exact 128-bit
-// rational convergents (matching Rust's i128 tick filter without narrowing to 64-bit).
+// rational convergents to avoid narrowing to 64 bits.
 func tickFilter(offset, every float64) (int64, int64, bool) {
 	if math.IsNaN(offset) || math.IsInf(offset, 0) || math.IsNaN(every) || math.IsInf(every, 0) {
 		return 0, 0, false

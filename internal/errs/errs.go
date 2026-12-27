@@ -39,7 +39,7 @@ func Errorf(offset int, format string, args ...any) *Error {
 	return &Error{Offset: offset, Message: fmt.Sprintf(format, args...)}
 }
 
-// Error formats the message and byte offset to match the Rust tgw::Error Display output.
+// Error formats the message and byte offset.
 func (e *Error) Error() string {
 	if e == nil {
 		return "<nil>"

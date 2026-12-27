@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -17,26 +16,8 @@ import (
 	"github.com/eaSyMaxSU/TheGreatWave/internal/guide"
 )
 
-func findRefBin() string {
-	if env := os.Getenv("TGW_RUST_REF"); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env
-		}
-	}
-	exe := "tgw"
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
-	cand := filepath.Join("..", "..", "target", "release", exe)
-	if _, err := os.Stat(cand); err == nil {
-		return cand
-	}
-	return ""
-}
-
 func mockRunner() Runner {
 	return Runner{
-		Version: "0.3.0",
 		RenderThemed: func(src string, out *[]byte, indent uint8, theme *tgw.Scheme) error {
 			*out = []byte("<svg indent=\"" + strconv.Itoa(int(indent)) + "\">" + src + "</svg>")
 			return nil
@@ -45,32 +26,6 @@ func mockRunner() Runner {
 			return "canonical:" + src, nil
 		},
 	}
-}
-
-func runRefBin(t *testing.T, stdin []byte, args ...string) (stdout, stderr string, exitCode int, ok bool) {
-	t.Helper()
-	refBinPath := findRefBin()
-	if refBinPath == "" {
-		return "", "", 0, false
-	}
-	cmd := exec.Command(refBinPath, args...)
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	code := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			t.Fatalf("exec ref bin: %v", err)
-		}
-	}
-	return outBuf.String(), errBuf.String(), code, true
 }
 
 func TestPositionalInputOutputAndConversion(t *testing.T) {
@@ -156,12 +111,6 @@ func TestMalformedOptionsFailWithoutSilentlyIgnoringPaths(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("args %v: code=%d, want 1", args, code)
 		}
-		if refOut, refErr, refCode, ok := runRefBin(t, nil, args...); ok {
-			if refCode != code || refOut != outBuf.String() || refErr != errBuf.String() {
-				t.Fatalf("args %v mismatch with ref bin:\n go:  code=%d out=%q err=%q\n ref: code=%d out=%q err=%q",
-					args, code, outBuf.String(), errBuf.String(), refCode, refOut, refErr)
-			}
-		}
 	}
 }
 
@@ -199,7 +148,7 @@ func TestCheckTextIncludesWarnings(t *testing.T) {
 	}
 }
 
-func TestHelpAndVersionMatchReference(t *testing.T) {
+func TestHelpAndVersion(t *testing.T) {
 	for _, flag := range []string{
 		"--input",
 		"--output",
@@ -239,17 +188,12 @@ func TestHelpAndVersionMatchReference(t *testing.T) {
 	for _, args := range [][]string{{"--help"}, {"-h"}, {"--version"}, {"-v"}, {"--help", "--unknown"}, {"-v", "--unknown"}} {
 		var outBuf, errBuf bytes.Buffer
 		code := Run(args, strings.NewReader(""), &outBuf, &errBuf, mockRunner())
-		if code != 0 || errBuf.Len() != 0 {
-			t.Fatalf("args %v: code=%d err=%q", args, code, errBuf.String())
+		want := tgw.Version + "\n"
+		if args[0] == "--help" || args[0] == "-h" {
+			want = HelpText
 		}
-		if refOut, refErr, refCode, ok := runRefBin(t, nil, args...); ok {
-			matches := outBuf.String() == refOut
-			if args[0] == "--help" || args[0] == "-h" {
-				matches = outBuf.String() == HelpText && strings.HasPrefix(HelpText, refOut)
-			}
-			if refCode != code || !matches || refErr != errBuf.String() {
-				t.Fatalf("args %v mismatch with ref bin:\n go:  %q\n ref: %q", args, outBuf.String(), refOut)
-			}
+		if code != 0 || errBuf.Len() != 0 || outBuf.String() != want {
+			t.Fatalf("args %v: code=%d out=%q err=%q", args, code, outBuf.String(), errBuf.String())
 		}
 	}
 }
@@ -314,7 +258,7 @@ func TestRenderRefusesToOverwriteDiagramAndAllowsInPlaceConvert(t *testing.T) {
 		}
 	}
 
-	// Ensure rendering over hard link or alias fails BEFORE truncating input and matches ref bin.
+	// Rendering over a hard link or alias must fail before truncating input.
 	for _, outPath := range []string{alias, hard} {
 		var outBuf, errBuf bytes.Buffer
 		code := Run([]string{input, "-o", outPath}, strings.NewReader(""), &outBuf, &errBuf, mockRunner())
@@ -323,11 +267,6 @@ func TestRenderRefusesToOverwriteDiagramAndAllowsInPlaceConvert(t *testing.T) {
 		}
 		if !strings.Contains(errBuf.String(), "the output would overwrite the diagram") {
 			t.Fatalf("unexpected stderr for %s: %q", outPath, errBuf.String())
-		}
-		if refOut, refErr, refCode, ok := runRefBin(t, nil, input, "-o", outPath); ok {
-			if refCode != code || refOut != outBuf.String() || refErr != errBuf.String() {
-				t.Fatalf("overwrite mismatch with ref bin for %s:\n go:  %q\n ref: %q", outPath, errBuf.String(), refErr)
-			}
 		}
 		after, err := os.ReadFile(input)
 		if err != nil || string(after) != original {
@@ -342,16 +281,10 @@ func TestRenderRefusesToOverwriteDiagramAndAllowsInPlaceConvert(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("expected exit 1 for case alias, got %d", code)
 		}
-		if refOut, refErr, refCode, ok := runRefBin(t, nil, input, "-o", upper); ok {
-			if refCode != code || refOut != outBuf.String() || refErr != errBuf.String() {
-				t.Fatalf("case alias mismatch with ref bin:\n go:  %q\n ref: %q", errBuf.String(), refErr)
-			}
-		}
 	}
 
 	// Verify in-place --convert with a syntax error does NOT truncate the input.
 	badConvertRunner := Runner{
-		Version: "0.3.0",
 		ToTGW: func(src string) (string, error) {
 			return "", errs.New(0, "syntax error")
 		},
@@ -392,22 +325,12 @@ func TestInvalidUTF8Rejected(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("expected code 1 for invalid utf8 file, got %d", code)
 	}
-	if refOut, refErr, refCode, ok := runRefBin(t, nil, badFile); ok {
-		if refCode != code || refOut != outBuf.String() || refErr != errBuf.String() {
-			t.Fatalf("invalid UTF-8 file mismatch:\n go:  %q\n ref: %q", errBuf.String(), refErr)
-		}
-	}
 
 	outBuf.Reset()
 	errBuf.Reset()
 	code = Run(nil, bytes.NewReader(badBytes), &outBuf, &errBuf, mockRunner())
 	if code != 1 {
 		t.Fatalf("expected code 1 for invalid utf8 stdin, got %d", code)
-	}
-	if refOut, refErr, refCode, ok := runRefBin(t, badBytes); ok {
-		if refCode != code || refOut != outBuf.String() || refErr != errBuf.String() {
-			t.Fatalf("invalid UTF-8 stdin mismatch:\n go:  %q\n ref: %q", errBuf.String(), refErr)
-		}
 	}
 }
 
@@ -435,24 +358,18 @@ func TestDiagnosticsUnicodeBOMTabsControlsAndBounds(t *testing.T) {
 		t.Fatalf("expected ellipsis in %q", longDiag)
 	}
 
-	// BOM-aware diagnostic on line 1 (with ref binary comparison).
+	// The initial BOM occupies one Unicode column in the original source.
 	bomSrc := "\ufeffclk: p?\n"
 	bomOffset := strings.IndexByte(bomSrc, '?')
 	bomRunner := Runner{
-		Version: "0.3.0",
 		RenderThemed: func(src string, out *[]byte, indent uint8, theme *tgw.Scheme) error {
 			return errs.New(bomOffset, "unknown wave symbol '?'; expected p n P N h l H L 0 1 x d u z = 2-9 . | < >")
 		},
 	}
 	var outBuf, errBuf bytes.Buffer
 	code := Run([]string{"-"}, strings.NewReader(bomSrc), &outBuf, &errBuf, bomRunner)
-	if code != 1 {
-		t.Fatalf("expected code 1, got %d", code)
-	}
-	if refOut, refErr, refCode, ok := runRefBin(t, []byte(bomSrc), "-"); ok {
-		if refCode != code || refOut != outBuf.String() || refErr != errBuf.String() {
-			t.Fatalf("BOM diagnostic mismatch with ref bin:\n go:  %q\n ref: %q", errBuf.String(), refErr)
-		}
+	if code != 1 || outBuf.Len() != 0 || !strings.HasPrefix(errBuf.String(), "tgw: <stdin>:1:8:") {
+		t.Fatalf("BOM diagnostic: code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
 	}
 
 	// Tab expansion and control character replacement, plus CRLF trimming.
@@ -518,7 +435,6 @@ func TestFileOutputAndErrorPaths(t *testing.T) {
 	// Convert error produces diagnostic.
 	errBuf.Reset()
 	convErrRunner := Runner{
-		Version: "0.3.0",
 		ToTGW: func(src string) (string, error) {
 			return "", errs.New(5, "bad convert")
 		},
@@ -556,7 +472,6 @@ func TestStdinStdoutTrailingNewlineAndIndent(t *testing.T) {
 
 	// Does not double trailing newline if already present.
 	r := Runner{
-		Version: "0.3.0",
 		RenderThemed: func(src string, out *[]byte, indent uint8, theme *tgw.Scheme) error {
 			*out = []byte("<svg/>\n")
 			return nil
