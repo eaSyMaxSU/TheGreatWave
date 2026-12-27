@@ -340,10 +340,10 @@ func parseGate(line scan.RawLine) (Gate, *errs.Error) {
 		return Gate{}, errs.New(line.At, "a gate exceeds 8 outputs")
 	}
 	if len(inputs) != kind.InputCount() {
-		return Gate{}, errs.Errorf(line.At, "%s takes %s", kind.Name(), countPhrase(kind.InputCount(), "input"))
+		return Gate{}, errs.Errorf(line.At, "%s takes %s", kind.Name(), countPhrase(kind.InputCount(), "input")).With("gtl.arity", "Use one input for not, select data0 data1 for mux, or two inputs for other gates.")
 	}
 	if len(outputs) != kind.OutputCount() {
-		return Gate{}, errs.Errorf(line.At, "%s takes %s", kind.Name(), countPhrase(kind.OutputCount(), "output"))
+		return Gate{}, errs.Errorf(line.At, "%s takes %s", kind.Name(), countPhrase(kind.OutputCount(), "output")).With("gtl.arity", "Write exactly one signal after ->.")
 	}
 	gateInputs := make([]Operand, 0, len(inputs))
 	for _, tok := range inputs {
@@ -410,7 +410,7 @@ func assignColumns(gates []Gate) *errs.Error {
 		gate := &gates[index]
 		for _, out := range gate.Outputs {
 			if _, exists := writers[out]; exists {
-				return errs.Errorf(gate.At, "duplicate result \"%s\"", out)
+				return errs.Errorf(gate.At, "duplicate result \"%s\"", out).With("gtl.duplicate_driver", "Give each gate a distinct output name.")
 			}
 			writers[out] = index
 		}
@@ -423,11 +423,11 @@ func assignColumns(gates []Gate) *errs.Error {
 				continue
 			}
 			if slices.Contains(gate.Outputs, name) {
-				return errs.Errorf(gate.At, "gate reads its own output \"%s\"", name)
+				return errs.Errorf(gate.At, "gate reads its own output \"%s\"", name).With("gtl.self_reference", "Use a primary input or the result of an earlier gate.")
 			}
 			if src, exists := writers[name]; exists && src >= index {
 				known := namesBefore(gates, index)
-				return errs.Errorf(gate.At, "result \"%s\" is not defined yet; results are %s", name, known)
+				return errs.Errorf(gate.At, "result \"%s\" is not defined yet; results are %s", name, known).With("gtl.forward_reference", "Place the gate that drives this signal before its readers.")
 			}
 		}
 	}

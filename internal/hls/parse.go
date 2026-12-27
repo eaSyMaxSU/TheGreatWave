@@ -493,7 +493,7 @@ func resolve(schedule *Schedule) *errs.Error {
 				if knownReady {
 					cycle = readyAt
 				}
-				return errs.Errorf(op.At, "result \"%s\" is not ready until cycle %d; results are %s", name, cycle, known)
+				return errs.Errorf(op.At, "result \"%s\" is not ready until cycle %d; results are %s", name, cycle, known).With("hls.not_ready", "Read the result in a separate operation at or after the indicated cycle.")
 			}
 		}
 		ready[op.Result] = op.Cycle + op.Latency

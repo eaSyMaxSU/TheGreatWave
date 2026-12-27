@@ -263,6 +263,11 @@ func TestAll75FixturesAndExamplesInvariants(t *testing.T) {
 				t.Fatalf("tgw.Render: %v", err)
 			}
 			assertWellFormedSVG(t, slash, svg)
+			report, err := tgw.Check(source)
+			if err != nil || report.Version != tgw.ReportVersion || report.Bytes != len(svg) ||
+				!strings.Contains(strings.SplitN(svg, ">", 2)[0], fmt.Sprintf(`width="%g" height="%g"`, report.Width, report.Height)) {
+				t.Fatalf("Check disagrees with %d-byte SVG: %+v, %v", len(svg), report, err)
+			}
 			if strings.Contains(slash, "/asm/") || strings.Contains(slash, "/hls/") || strings.Contains(slash, "/gtl/") ||
 				slash == "tests/fixtures/asm.tgw" || slash == "examples/asm.tgw" ||
 				slash == "examples/hls.tgw" || slash == "examples/gtl.tgw" {
@@ -971,8 +976,8 @@ func TestBOMAwareErrorsAndDelayedLayoutFailureClearsOut(t *testing.T) {
 		}
 	}
 
-	if tgw.Version != "1.0.0" {
-		t.Fatalf("tgw.Version = %q, want %q", tgw.Version, "1.0.0")
+	if tgw.Version != "1.1.0" {
+		t.Fatalf("tgw.Version = %q, want %q", tgw.Version, "1.1.0")
 	}
 }
 

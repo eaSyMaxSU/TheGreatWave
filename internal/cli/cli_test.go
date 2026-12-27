@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/eaSyMaxSU/TheGreatWave"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
+	"github.com/eaSyMaxSU/TheGreatWave/internal/guide"
 )
 
 func findRefBin() string {
@@ -35,8 +37,9 @@ func findRefBin() string {
 func mockRunner() Runner {
 	return Runner{
 		Version: "0.3.0",
-		RenderOpts: func(src string, out []byte, indent uint8) ([]byte, error) {
-			return append(out[:0], []byte("<svg indent=\""+strconv.Itoa(int(indent))+"\">"+src+"</svg>")...), nil
+		RenderThemed: func(src string, out *[]byte, indent uint8, theme *tgw.Scheme) error {
+			*out = []byte("<svg indent=\"" + strconv.Itoa(int(indent)) + "\">" + src + "</svg>")
+			return nil
 		},
 		ToTGW: func(src string) (string, error) {
 			return "canonical:" + src, nil
@@ -162,12 +165,49 @@ func TestMalformedOptionsFailWithoutSilentlyIgnoringPaths(t *testing.T) {
 	}
 }
 
+func TestCheckAndThemeOptionErrors(t *testing.T) {
+	output := filepath.Join(t.TempDir(), "out.svg")
+	runner := mockRunner()
+	runner.Check = tgw.Check
+	for _, args := range [][]string{
+		{"--json"}, {"--json", "--convert"}, {"--check=true"}, {"--check", "--json=1"},
+		{"--check", "--convert"}, {"--convert", "--check"},
+		{"--check", "--json", "-o", output}, {"--output=" + output, "--check"},
+		{"--check", "-t", "0"}, {"--indent=2", "--check"},
+		{"--theme=light", "--check"}, {"--check", "--theme", "dark"},
+		{"--convert", "--theme=dark"}, {"--theme"}, {"--theme="}, {"--theme", "auto"},
+	} {
+		var out, stderr bytes.Buffer
+		code := Run(args, strings.NewReader("clk: p"), &out, &stderr, runner)
+		if code != 1 || out.Len() != 0 || !strings.HasPrefix(stderr.String(), "tgw: ") {
+			t.Fatalf("args %v: code=%d out=%q err=%q", args, code, out.String(), stderr.String())
+		}
+	}
+	if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("--check must not create %q: %v", output, err)
+	}
+}
+
+func TestCheckTextIncludesWarnings(t *testing.T) {
+	runner := Runner{Check: func(src string) (tgw.Report, error) {
+		return tgw.Report{Kind: "wvf", Width: 125.5, Height: 80, Bytes: 900, Warnings: []string{"first", "second"}}, nil
+	}}
+	var out, stderr bytes.Buffer
+	code := Run([]string{"--check", "-"}, strings.NewReader("clk: p"), &out, &stderr, runner)
+	if code != 0 || stderr.Len() != 0 || out.String() != "wvf: 125.5 x 80, 900 bytes\nwarning: first\nwarning: second\n" {
+		t.Fatalf("code=%d out=%q err=%q", code, out.String(), stderr.String())
+	}
+}
+
 func TestHelpAndVersionMatchReference(t *testing.T) {
 	for _, flag := range []string{
 		"--input",
 		"--output",
 		"--convert",
 		"--indent",
+		"--check",
+		"--json",
+		"--theme",
 		"--help",
 		"--version",
 	} {
@@ -189,6 +229,7 @@ func TestHelpAndVersionMatchReference(t *testing.T) {
 		"[setup]",
 		`@edge setup~>hold "tSU"`,
 		"A # comment",
+		guide.Examples,
 	} {
 		if !strings.Contains(HelpText, needle) {
 			t.Fatalf("HelpText missing %q", needle)
@@ -202,7 +243,11 @@ func TestHelpAndVersionMatchReference(t *testing.T) {
 			t.Fatalf("args %v: code=%d err=%q", args, code, errBuf.String())
 		}
 		if refOut, refErr, refCode, ok := runRefBin(t, nil, args...); ok {
-			if refCode != code || refOut != outBuf.String() || refErr != errBuf.String() {
+			matches := outBuf.String() == refOut
+			if args[0] == "--help" || args[0] == "-h" {
+				matches = outBuf.String() == HelpText && strings.HasPrefix(HelpText, refOut)
+			}
+			if refCode != code || !matches || refErr != errBuf.String() {
 				t.Fatalf("args %v mismatch with ref bin:\n go:  %q\n ref: %q", args, outBuf.String(), refOut)
 			}
 		}
@@ -395,8 +440,8 @@ func TestDiagnosticsUnicodeBOMTabsControlsAndBounds(t *testing.T) {
 	bomOffset := strings.IndexByte(bomSrc, '?')
 	bomRunner := Runner{
 		Version: "0.3.0",
-		RenderOpts: func(src string, out []byte, indent uint8) ([]byte, error) {
-			return nil, errs.New(bomOffset, "unknown wave symbol '?'; expected p n P N h l H L 0 1 x d u z = 2-9 . | < >")
+		RenderThemed: func(src string, out *[]byte, indent uint8, theme *tgw.Scheme) error {
+			return errs.New(bomOffset, "unknown wave symbol '?'; expected p n P N h l H L 0 1 x d u z = 2-9 . | < >")
 		},
 	}
 	var outBuf, errBuf bytes.Buffer
@@ -422,6 +467,10 @@ func TestDiagnosticsUnicodeBOMTabsControlsAndBounds(t *testing.T) {
 	midDiag := Diagnostic("u.tgw", "时钟", 1, "mid")
 	if !strings.HasPrefix(midDiag, "u.tgw:1:1: mid\n") {
 		t.Fatalf("mid-rune diag = %q", midDiag)
+	}
+	badDiag := Diagnostic("u.tgw", "时\n钟\x80", len("时\n钟"), "bad")
+	if !strings.HasPrefix(badDiag, "u.tgw:2:2: bad\n") {
+		t.Fatalf("invalid byte diag = %q", badDiag)
 	}
 	endDiag := Diagnostic("u.tgw", "时钟", 999, "end")
 	if !strings.HasPrefix(endDiag, "u.tgw:1:3: end\n") {
@@ -482,11 +531,15 @@ func TestFileOutputAndErrorPaths(t *testing.T) {
 	// Unconfigured callbacks return clean errors instead of panicking.
 	errBuf.Reset()
 	if code = Run(nil, strings.NewReader("clk: p"), &outBuf, &errBuf, Runner{}); code != 1 {
-		t.Fatalf("nil RenderOpts: code=%d", code)
+		t.Fatalf("nil RenderThemed: code=%d", code)
 	}
 	errBuf.Reset()
 	if code = Run([]string{"--convert"}, strings.NewReader("clk: p"), &outBuf, &errBuf, Runner{}); code != 1 {
 		t.Fatalf("nil ToTGW: code=%d", code)
+	}
+	errBuf.Reset()
+	if code = Run([]string{"--check"}, strings.NewReader("clk: p"), &outBuf, &errBuf, Runner{}); code != 1 {
+		t.Fatalf("nil Check: code=%d", code)
 	}
 }
 
@@ -504,8 +557,9 @@ func TestStdinStdoutTrailingNewlineAndIndent(t *testing.T) {
 	// Does not double trailing newline if already present.
 	r := Runner{
 		Version: "0.3.0",
-		RenderOpts: func(src string, out []byte, indent uint8) ([]byte, error) {
-			return []byte("<svg/>\n"), nil
+		RenderThemed: func(src string, out *[]byte, indent uint8, theme *tgw.Scheme) error {
+			*out = []byte("<svg/>\n")
+			return nil
 		},
 	}
 	outBuf.Reset()

@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +15,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/eaSyMaxSU/TheGreatWave"
 	"github.com/eaSyMaxSU/TheGreatWave/internal/errs"
+	"github.com/eaSyMaxSU/TheGreatWave/internal/guide"
 )
 
 // HelpText is the exact usage text printed by --help and -h.
@@ -55,14 +58,21 @@ const HelpText = "The Great Wave \u2014 ASIC timing diagrams in a text language 
 	"  A file that starts with @hls is a schedule. Time runs down, one band per cycle.\n" +
 	"  !N keeps that unit busy for N cycles.\n" +
 	"  A file that starts with @gtl is a gate netlist. Signals run left to right.\n" +
-	"  not takes one input, mux takes a select and two data inputs, and the rest take two.\n"
+	"  not takes one input, mux takes a select and two data inputs, and the rest take two.\n" +
+	"\n" +
+	"Additional options:\n" +
+	"      --check          Validate the full render and print a report instead of SVG\n" +
+	"      --json           With --check, write the report or diagnostic as JSON to stdout\n" +
+	"      --theme NAME     SVG palette: light (default) or dark\n" +
+	"\n" +
+	"Diagram examples (one input each):\n" + guide.Examples
 
-// Runner provides the version string and diagram rendering/formatting hooks
-// used by the CLI.
+// Runner provides the version string and diagram operations used by the CLI.
 type Runner struct {
-	Version    string
-	RenderOpts func(src string, out []byte, indent uint8) ([]byte, error)
-	ToTGW      func(src string) (string, error)
+	Version      string
+	RenderThemed func(src string, out *[]byte, indent uint8, theme *tgw.Scheme) error
+	ToTGW        func(src string) (string, error)
+	Check        func(src string) (tgw.Report, error)
 }
 
 type action uint8
@@ -70,6 +80,7 @@ type action uint8
 const (
 	actionRender action = iota
 	actionConvert
+	actionCheck
 	actionHelp
 	actionVersion
 )
@@ -80,6 +91,8 @@ type options struct {
 	output    string
 	hasOutput bool
 	indent    uint8
+	theme     *tgw.Scheme
+	json      bool
 	action    action
 }
 
@@ -90,11 +103,16 @@ func RunOS(runner Runner) int {
 	return Run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, runner)
 }
 
+var errReported = errors.New("diagnostic written to stdout")
+
 // Run executes the CLI with explicit arguments, streams, and callbacks,
-// returning 0 on success or 1 after writing an error line to stderr.
+// returning 0 on success or 1 on failure. Only --check --json reports source
+// errors on stdout; other diagnostics go to stderr.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, runner Runner) int {
 	if err := run(args, stdin, stdout, runner); err != nil {
-		_, _ = fmt.Fprintf(stderr, "tgw: %s\n", err.Error())
+		if err != errReported {
+			_, _ = fmt.Fprintf(stderr, "tgw: %s\n", err.Error())
+		}
 		return 1
 	}
 	return 0
@@ -111,7 +129,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer, runner Runner) error 
 	case actionVersion:
 		version := runner.Version
 		if version == "" {
-			version = "1.0.0"
+			version = tgw.Version
 		}
 		return writeStdout(stdout, []byte(version+"\n"))
 	}
@@ -125,54 +143,75 @@ func run(args []string, stdin io.Reader, stdout io.Writer, runner Runner) error 
 		}
 	}
 
-	label := "<stdin>"
-	if hasFileInput {
-		label = opts.input
-	}
-
+	label := "stdin"
 	var raw []byte
 	if hasFileInput {
+		label = opts.input
 		raw, err = os.ReadFile(opts.input)
 		if err != nil {
 			return fmt.Errorf("%s: %v", opts.input, unwrapPathErr(err))
-		}
-		if !utf8.Valid(raw) {
-			return fmt.Errorf("%s: stream did not contain valid UTF-8", opts.input)
 		}
 	} else {
 		raw, err = io.ReadAll(stdin)
 		if err != nil {
 			return fmt.Errorf("stdin: %v", err)
 		}
-		if !utf8.Valid(raw) {
-			return errors.New("stdin: stream did not contain valid UTF-8")
-		}
+	}
+	// Check locates invalid UTF-8 in the source; other modes keep the Rust stream error.
+	if opts.action != actionCheck && !utf8.Valid(raw) {
+		return fmt.Errorf("%s: stream did not contain valid UTF-8", label)
 	}
 	source := string(raw)
 
 	var out []byte
-	if opts.action == actionConvert {
+	switch opts.action {
+	case actionCheck:
+		if runner.Check == nil {
+			return errors.New("checker not configured")
+		}
+		var report tgw.Report
+		report, err = runner.Check(source)
+		if opts.json {
+			if err == nil {
+				return writeJSON(stdout, report)
+			}
+			failure := struct {
+				Version int            `json:"version"`
+				Error   tgw.Diagnostic `json:"error"`
+			}{tgw.ReportVersion, tgw.Diagnose(source, err)}
+			if err := writeJSON(stdout, failure); err != nil {
+				return err
+			}
+			return errReported
+		}
+		if err == nil {
+			out = fmt.Appendf(out, "%s: %g x %g, %d bytes\n", report.Kind, report.Width, report.Height, report.Bytes)
+			for _, warning := range report.Warnings {
+				out = fmt.Appendf(out, "warning: %s\n", warning)
+			}
+		}
+	case actionConvert:
 		if runner.ToTGW == nil {
 			return errors.New("converter not configured")
 		}
-		text, convErr := runner.ToTGW(source)
-		if convErr != nil {
-			offset, msg := errorDetails(convErr)
-			return errors.New(Diagnostic(label, source, offset, msg))
-		}
-		out = terminate([]byte(text))
-	} else {
-		if runner.RenderOpts == nil {
+		var text string
+		text, err = runner.ToTGW(source)
+		out = []byte(text)
+	case actionRender:
+		if runner.RenderThemed == nil {
 			return errors.New("renderer not configured")
 		}
-		rendered, rendErr := runner.RenderOpts(source, nil, opts.indent)
-		if rendErr != nil {
-			offset, msg := errorDetails(rendErr)
-			return errors.New(Diagnostic(label, source, offset, msg))
+		err = runner.RenderThemed(source, &out, opts.indent, opts.theme)
+	}
+	if err != nil {
+		if !hasFileInput {
+			label = "<stdin>"
 		}
-		out = terminate(rendered)
+		offset, msg := errorDetails(err)
+		return errors.New(Diagnostic(label, source, offset, msg))
 	}
 
+	out = terminate(out)
 	if hasFileOutput {
 		if err := os.WriteFile(opts.output, out, 0o666); err != nil {
 			return fmt.Errorf("%s: %v", opts.output, unwrapPathErr(err))
@@ -184,6 +223,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer, runner Runner) error 
 
 func parseOptions(args []string) (options, error) {
 	cfg := options{action: actionRender}
+	var check, hasIndent bool
 	positionalOnly := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -202,9 +242,13 @@ func parseOptions(args []string) (options, error) {
 				return cfg, nil
 			case flag == "--convert" && !hasInline:
 				cfg.action = actionConvert
+			case flag == "--check" && !hasInline:
+				check = true
+			case flag == "--json" && !hasInline:
+				cfg.json = true
 			case flag == "-i" || flag == "--input" ||
 				flag == "-o" || flag == "--output" ||
-				flag == "-t" || flag == "--indent":
+				flag == "-t" || flag == "--indent" || flag == "--theme":
 				var value string
 				if hasInline {
 					value = inline
@@ -237,6 +281,16 @@ func parseOptions(args []string) (options, error) {
 						return options{}, errors.New("--indent must be an integer from 0 to 255")
 					}
 					cfg.indent = v
+					hasIndent = true
+				case "--theme":
+					switch value {
+					case "light":
+						cfg.theme = &tgw.Light
+					case "dark":
+						cfg.theme = &tgw.Dark
+					default:
+						return options{}, errors.New("--theme must be light or dark")
+					}
 				}
 			default:
 				return options{}, fmt.Errorf("unknown option %s; use --help for usage", arg)
@@ -248,6 +302,17 @@ func parseOptions(args []string) (options, error) {
 			cfg.input = arg
 			cfg.hasInput = true
 		}
+	}
+	if check {
+		if cfg.action == actionConvert || cfg.hasOutput || hasIndent {
+			return options{}, errors.New("--check cannot be used with --convert, --output or --indent")
+		}
+		cfg.action = actionCheck
+	} else if cfg.json {
+		return options{}, errors.New("--json requires --check")
+	}
+	if cfg.theme != nil && cfg.action != actionRender {
+		return options{}, errors.New("--theme requires SVG output")
 	}
 	return cfg, nil
 }
@@ -281,6 +346,14 @@ func terminate(output []byte) []byte {
 		return append(output, '\n')
 	}
 	return output
+}
+
+func writeJSON(w io.Writer, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return writeStdout(w, append(data, '\n'))
 }
 
 func writeStdout(w io.Writer, data []byte) error {
@@ -393,30 +466,20 @@ func splitRawParentBase(p string) (parent, base string) {
 // Diagnostic formats a parse or render error with 1-based line and Unicode
 // rune-column numbers and a bounded source excerpt pointing at offset.
 func Diagnostic(label, source string, offset int, message string) string {
-	if offset < 0 {
-		offset = 0
+	offset = min(max(offset, 0), len(source))
+	// Snap offsets inside a rune back to its start, but not an invalid UTF-8 byte.
+	if offset < len(source) && !utf8.RuneStart(source[offset]) && utf8.ValidString(source) {
+		for !utf8.RuneStart(source[offset]) {
+			offset--
+		}
 	}
-	if offset > len(source) {
-		offset = len(source)
-	}
-	for offset > 0 && offset < len(source) && !utf8.RuneStart(source[offset]) {
-		offset--
-	}
-	before := source[:offset]
-	line := strings.Count(before, "\n") + 1
-	start := 0
-	if idx := strings.LastIndexByte(before, '\n'); idx >= 0 {
-		start = idx + 1
-	}
+	line, column := errs.Position(source, offset)
+	start := strings.LastIndexByte(source[:offset], '\n') + 1
 	end := len(source)
 	if idx := strings.IndexByte(source[offset:], '\n'); idx >= 0 {
 		end = offset + idx
 	}
-	column := utf8.RuneCountInString(source[start:offset])
-	left := 0
-	if column > 60 {
-		left = column - 60
-	}
+	left := max(0, column-1-60)
 	var snippet strings.Builder
 	caret := 0
 	if left != 0 {
@@ -444,7 +507,7 @@ func Diagnostic(label, source string, offset int, message string) string {
 			} else {
 				snippet.WriteRune(c)
 			}
-			if runeIdx < column {
+			if runeIdx < column-1 {
 				caret += width
 			}
 			shown += width
@@ -461,7 +524,7 @@ func Diagnostic(label, source string, offset int, message string) string {
 		"%s:%d:%d: %s\n %s | %s\n %s | %s^",
 		label,
 		line,
-		column+1,
+		column,
 		message,
 		lineStr,
 		snippet.String(),

@@ -286,6 +286,81 @@ func TestHandshakeKeepsConditionalOutputAndALeftReturn(t *testing.T) {
 	}
 }
 
+func TestDecisionWiresReachTheirStatesWithoutCrossingNodes(t *testing.T) {
+	chart, err := Parse(`@asm
+wait:
+  ? ready
+    1 (take=1) send
+    0 wait
+delay:
+  > wait
+send:
+  > delay
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scene := ComputeLayout(chart)
+	top, bottom := map[string]draw.Point{}, map[string]draw.Point{}
+	var right, left draw.Point
+	for _, node := range scene.Nodes {
+		name := node.Lines[0]
+		top[name] = draw.Point{X: node.X + node.W/2, Y: node.Y}
+		bottom[name] = draw.Point{X: node.X + node.W/2, Y: node.Y + node.H}
+		switch node.Kind {
+		case KindDiamond:
+			right = draw.Point{X: node.X + node.W, Y: node.Y + node.H/2}
+		case KindCond:
+			left = draw.Point{X: node.X, Y: node.Y + node.H/2}
+		}
+	}
+	// Zero loops back. One goes through the conditional output and skips delay.
+	type target struct {
+		at    draw.Point
+		arrow bool
+	}
+	want := map[draw.Point]target{
+		bottom["wait"]:   {top["ready"], false},
+		bottom["ready"]:  {top["wait"], true},
+		right:            {left, false},
+		bottom["take=1"]: {top["send"], true},
+		bottom["delay"]:  {top["wait"], true},
+		bottom["send"]:   {top["delay"], true},
+	}
+	if len(scene.Paths) != len(want)+1 {
+		t.Fatalf("expected an entry arrow and %d routes, got %d paths", len(want), len(scene.Paths))
+	}
+	for _, path := range scene.Paths {
+		pts := path.Points
+		if len(pts) < 2 {
+			t.Fatalf("incomplete path: %+v", path)
+		}
+		for i, a := range pts[:len(pts)-1] {
+			b := pts[i+1]
+			if a.X != b.X && a.Y != b.Y {
+				t.Fatalf("diagonal segment %v -> %v", a, b)
+			}
+			for _, n := range scene.Nodes {
+				if max(a.X, b.X) > n.X && min(a.X, b.X) < n.X+n.W &&
+					max(a.Y, b.Y) > n.Y && min(a.Y, b.Y) < n.Y+n.H {
+					t.Fatalf("segment %v -> %v crosses %q", a, b, n.Lines[0])
+				}
+			}
+		}
+		from, to := pts[0], pts[len(pts)-1]
+		if from.Y < top["wait"].Y && to == top["wait"] && path.Arrow {
+			continue // Initial entry arrow.
+		}
+		if dst, ok := want[from]; !ok || to != dst.at || path.Arrow != dst.arrow {
+			t.Fatalf("unexpected path %+v; remaining targets: %v", path, want)
+		}
+		delete(want, from)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing routes: %v", want)
+	}
+}
+
 // --- Tests ported from src/asm_emit.rs ---
 
 func TestGeometryStaysOnIntegersAndJoinsTheNextState(t *testing.T) {

@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the Go port version reported by the tgw CLI and library.
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 // Error is a structured parse or render error with a byte offset into the input source.
 type Error = errs.Error
@@ -136,10 +136,9 @@ func adjustError(err *errs.Error, base int) *errs.Error {
 	if err == nil {
 		return nil
 	}
-	return &errs.Error{
-		Offset:  err.Offset + base,
-		Message: err.Message,
-	}
+	adjusted := *err
+	adjusted.Offset += base
+	return &adjusted
 }
 
 func firstInvalidUTF8(s string) int {
@@ -161,7 +160,7 @@ func firstInvalidUTF8(s string) int {
 // Rendering may still reject out-of-range timing geometry on the first render.
 func Parse(source string) (*Diagram, error) {
 	if !utf8.ValidString(source) {
-		return nil, errs.New(firstInvalidUTF8(source), "input is not valid UTF-8")
+		return nil, errs.New(firstInvalidUTF8(source), "input is not valid UTF-8").With("input.invalid_utf8", "Encode the diagram as UTF-8.")
 	}
 	// Strip at most one leading UTF-8 BOM for header dispatch, then pass raw
 	// source to each engine parser (which strips at most one BOM itself and

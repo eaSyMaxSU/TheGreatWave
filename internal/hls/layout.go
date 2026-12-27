@@ -51,6 +51,7 @@ type Scene struct {
 	CellW     int64
 	Units     []Unit
 	Wires     []Wire
+	Blocked   int
 	Dots      []Mark
 	Registers []Mark
 	Tags      []Tag
@@ -175,8 +176,36 @@ func ComputeLayout(s *Schedule) *Scene {
 		}
 	}
 
-	cols, colOf := placeColumns(ops, exprs)
+	cols, colOf := placeColumns(ops, exprs, nil)
 	links := buildLinks(ops)
+	blocked := blockedLinks(ops, links, colOf)
+	if blocked > 0 {
+		// Retry only obstructed layouts. Group short operations toward the
+		// left, breaking ties by the first reader's operand order, then source
+		// order. Neither the schedule nor the ports change.
+		order := make([]int, len(ops))
+		firstRead := make([]int, len(ops))
+		for i := range ops {
+			order[i], firstRead[i] = i, len(links)
+		}
+		for i, lk := range links {
+			firstRead[lk.from] = min(firstRead[lk.from], i)
+		}
+		sort.SliceStable(order, func(i, j int) bool {
+			a, b := order[i], order[j]
+			if ops[a].Cycle != ops[b].Cycle {
+				return ops[a].Cycle < ops[b].Cycle
+			}
+			if ops[a].Latency != ops[b].Latency {
+				return ops[a].Latency < ops[b].Latency
+			}
+			return firstRead[a] < firstRead[b]
+		})
+		alt, placement := placeColumns(ops, exprs, order)
+		if n := blockedLinks(ops, links, placement); n < blocked {
+			cols, colOf, blocked = alt, placement, n
+		}
+	}
 	used := make([]bool, len(ops))
 	longCount := 0
 	for _, lk := range links {
@@ -543,6 +572,7 @@ func ComputeLayout(s *Schedule) *Scene {
 		CellW:     cellW,
 		Units:     units,
 		Wires:     wires,
+		Blocked:   blocked,
 		Dots:      dots,
 		Registers: registers,
 		Tags:      tags,
@@ -632,10 +662,35 @@ func kindIndex(kind Kind) int {
 	}
 }
 
-func placeColumns(ops []Op, exprs []measuredExpr) ([]column, []int) {
+// Only the horizontal track leaving a producer can pass behind a card.
+// A long connection makes its final turn in the gap next to the reader.
+func blockedLinks(ops []Op, links []link, colOf []int) int {
+	var occupied [maxOps]uint64 // one bit per routing zone under a busy card
+	for i, op := range ops {
+		if op.Latency > 1 {
+			occupied[colOf[i]] |= (1<<(op.Latency-1) - 1) << op.Cycle
+		}
+	}
+	blocked := 0
+	for _, lk := range links {
+		a, b := colOf[lk.from], colOf[lk.to]
+		for col := min(a, b) + 1; col < max(a, b); col++ {
+			if occupied[col]&(1<<lk.end) != 0 {
+				blocked++
+				break
+			}
+		}
+	}
+	return blocked
+}
+
+func placeColumns(ops []Op, exprs []measuredExpr, order []int) ([]column, []int) {
 	var cols []column
 	colOf := make([]int, len(ops))
 	for i := range ops {
+		if order != nil {
+			i = order[i]
+		}
 		op := &ops[i]
 		w := cardWidthMeasured(exprs[i].w, op.Result, op.Latency)
 		slot := -1

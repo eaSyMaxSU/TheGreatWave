@@ -85,7 +85,7 @@ func visibleBricks(w *waveOut) int64 {
 }
 
 func tooLong() *errs.Error {
-	return errs.New(0, "wave is too long")
+	return errs.New(0, "wave is too long").With("wave.out_of_range", "Reduce the period, phase or waveform length.")
 }
 
 func timingScale(period float64, hscale int32) (float64, *errs.Error) {

@@ -4,12 +4,29 @@ package errs
 import (
 	"fmt"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 // Error describes a failure at a byte offset in the input source.
 type Error struct {
 	Offset  int
 	Message string
+	Code    string
+	Hint    string
+}
+
+// With attaches a stable classification without changing the displayed error.
+func (e *Error) With(code, hint string) *Error {
+	e.Code, e.Hint = code, hint
+	return e
+}
+
+// Position translates a zero-based byte offset to a one-based Unicode position.
+func Position(source string, offset int) (line, column int) {
+	prefix := source[:min(max(offset, 0), len(source))]
+	start := strings.LastIndexByte(prefix, '\n') + 1
+	return strings.Count(prefix, "\n") + 1, utf8.RuneCountInString(prefix[start:]) + 1
 }
 
 // New constructs a structured *Error at the given byte offset.

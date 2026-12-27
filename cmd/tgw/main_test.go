@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/eaSyMaxSU/TheGreatWave"
+	"github.com/eaSyMaxSU/TheGreatWave/internal/guide"
 )
 
 func findRustRefBin(repoRoot string) string {
@@ -99,9 +101,12 @@ func TestSubprocessCLIAndRustParity(t *testing.T) {
 		if goHelpCode != 0 || goHelpErr != "" || !strings.Contains(goHelp, "Usage: tgw [OPTIONS] [INPUT]") {
 			t.Fatalf("%s failed: code=%d err=%q", flag, goHelpCode, goHelpErr)
 		}
+		if !strings.Contains(goHelp, guide.Examples) {
+			t.Fatalf("%s missing shared diagram examples", flag)
+		}
 		if refBin != "" {
 			refHelp, refHelpErr, refHelpCode := runCLI(t, refBin, repoRoot, nil, flag)
-			if goHelp != refHelp || goHelpErr != refHelpErr || goHelpCode != refHelpCode {
+			if !strings.HasPrefix(goHelp, refHelp) || goHelpErr != refHelpErr || goHelpCode != refHelpCode {
 				t.Fatalf("%s mismatch:\ngo: (%d, %q)\nref: (%d, %q)", flag, goHelpCode, goHelp, refHelpCode, refHelp)
 			}
 		}
@@ -194,6 +199,82 @@ func TestSubprocessCLIAndRustParity(t *testing.T) {
 					args, goCode, goOut, goErr, refCode, refOut, refErr)
 			}
 		}
+	}
+}
+
+func TestSubprocessCheckAndThemes(t *testing.T) {
+	bin := buildGoCLI(t)
+	dir := t.TempDir()
+	const source = "@gtl\nmux sel a b -> y\n"
+	report, err := tgw.Check(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, stderr, code := runCLI(t, bin, dir, []byte(source), "--json", "-", "--check")
+	if code != 0 || stderr != "" || out != string(want)+"\n" {
+		t.Fatalf("check: code=%d stderr=%q stdout=%q, want %s", code, stderr, out, want)
+	}
+
+	for _, tc := range []struct {
+		args  []string
+		theme *tgw.Scheme
+	}{
+		{[]string{"--theme=light", "-t", "2"}, &tgw.Light},
+		{[]string{"--indent=2", "--theme", "dark"}, &tgw.Dark},
+	} {
+		var svg []byte
+		if err := tgw.RenderThemed(source, &svg, 2, tc.theme); err != nil {
+			t.Fatal(err)
+		}
+		out, stderr, code := runCLI(t, bin, dir, []byte(source), tc.args...)
+		if code != 0 || stderr != "" || out != string(svg) {
+			t.Fatalf("%v: code=%d stderr=%q, stdout does not match RenderThemed", tc.args, code, stderr)
+		}
+	}
+
+	for _, bad := range []string{
+		"@wvf\n时钟: p?\n",
+		"@wvf\nclk: p... ; node=.a..\n@edge a->b setup\n",
+		"clk: p\x80",
+	} {
+		_, checkErr := tgw.Check(bad)
+		if checkErr == nil {
+			t.Fatalf("expected %q to fail validation", bad)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "bad.tgw"), []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			stdin []byte
+			args  []string
+		}{
+			{[]byte(bad), []string{"--check", "--json"}},
+			{nil, []string{"--check", "bad.tgw", "--json"}},
+		} {
+			out, stderr, code := runCLI(t, bin, dir, tc.stdin, tc.args...)
+			var got struct {
+				Version int            `json:"version"`
+				Error   tgw.Diagnostic `json:"error"`
+			}
+			if code != 1 || stderr != "" || json.Unmarshal([]byte(out), &got) != nil {
+				t.Fatalf("%v on %q: code=%d stderr=%q stdout=%q", tc.args, bad, code, stderr, out)
+			}
+			if got.Version != tgw.ReportVersion || got.Error != tgw.Diagnose(bad, checkErr) {
+				t.Fatalf("%v on %q: unexpected diagnostic %s", tc.args, bad, out)
+			}
+		}
+	}
+	out, stderr, code = runCLI(t, bin, dir, []byte("@wvf\n时钟: p?\n"), "--check")
+	if code != 1 || out != "" || !strings.HasPrefix(stderr, "tgw: <stdin>:2:6:") {
+		t.Fatalf("text diagnostic: code=%d stderr=%q stdout=%q", code, stderr, out)
+	}
+	out, stderr, code = runCLI(t, bin, dir, nil, "--check", "--json", "missing.tgw")
+	if code != 1 || out != "" || !strings.HasPrefix(stderr, "tgw: missing.tgw:") {
+		t.Fatalf("read error: code=%d stderr=%q stdout=%q", code, stderr, out)
 	}
 }
 

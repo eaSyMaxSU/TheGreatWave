@@ -352,7 +352,7 @@ func parseDecision(lines []scan.RawLine, index *int, depth uint32) (*Decision, *
 	hasTrailing := line.HasTrailing
 	*index++
 	if *index >= len(lines) || lines[*index].Text == "" || lines[*index].Indent <= headerIndent {
-		return nil, errs.New(at, "decision needs exits 0 and 1")
+		return nil, missingExits(at)
 	}
 	exitIndent := lines[*index].Indent
 	zero, one, err := parseExits(lines, index, at, exitIndent, exitIndent, true, depth)
@@ -392,6 +392,10 @@ func parseNestedExits(
 	}, nil
 }
 
+func missingExits(at int) *errs.Error {
+	return errs.New(at, "decision needs exits 0 and 1").With("asm.missing_exits", "Indent one 0 branch and one 1 branch under the decision.")
+}
+
 func parseExits(
 	lines []scan.RawLine,
 	index *int,
@@ -427,13 +431,13 @@ func parseExits(
 		}
 		if digit == '0' {
 			if hasZero {
-				return Branch{}, Branch{}, errs.New(headerAt, "decision needs exits 0 and 1")
+				return Branch{}, Branch{}, missingExits(headerAt)
 			}
 			zero = branch
 			hasZero = true
 		} else {
 			if hasOne {
-				return Branch{}, Branch{}, errs.New(headerAt, "decision needs exits 0 and 1")
+				return Branch{}, Branch{}, missingExits(headerAt)
 			}
 			one = branch
 			hasOne = true
@@ -441,7 +445,7 @@ func parseExits(
 		count++
 	}
 	if !hasZero || !hasOne {
-		return Branch{}, Branch{}, errs.New(headerAt, "decision needs exits 0 and 1")
+		return Branch{}, Branch{}, missingExits(headerAt)
 	}
 	return zero, one, nil
 }
@@ -476,7 +480,7 @@ func parseBranch(lines []scan.RawLine, index *int, depth uint32) (byte, Branch, 
 			return 0, Branch{}, errs.New(at, "decision nesting exceeds 32 levels")
 		}
 		if *index >= len(lines) || lines[*index].Text == "" || lines[*index].Indent <= lineIndent {
-			return 0, Branch{}, errs.New(at, "decision needs exits 0 and 1")
+			return 0, Branch{}, missingExits(at)
 		}
 		dec, err := parseNestedExits(lines, index, lineIndent, at, value, depth+1)
 		if err != nil {
@@ -774,7 +778,7 @@ func checkLink(link Link, names map[string]int, chart *Chart) *errs.Error {
 		}
 		known = "states are " + strings.Join(list, ", ")
 	}
-	return errs.Errorf(link.At, "unknown state %s; %s", quotePlain(link.Target), known)
+	return errs.Errorf(link.At, "unknown state %s; %s", quotePlain(link.Target), known).With("asm.unknown_state", "Use an existing state or declare the target at column 1 followed by a colon.")
 }
 
 func quotePlain(name string) string {

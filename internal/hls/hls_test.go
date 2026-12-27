@@ -280,6 +280,87 @@ func TestDividerCoversThreeBandsAndWiresStayOutOfCards(t *testing.T) {
 	}
 }
 
+func TestWiresReachOrderedOperandsAcrossMultiCycleCards(t *testing.T) {
+	sched, err := Parse(`@hls
+0:
+  * raw factor -> product !2
+  + a b -> bias
+1:
+  - bias 1 -> corrected
+2:
+  / corrected product -> ratio !2
+4:
+  - ratio bias -> result
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scene := ComputeLayout(sched)
+	left := map[string]draw.Point{}
+	right := map[string]draw.Point{}
+	output := map[string]draw.Point{}
+	for _, u := range scene.Units {
+		left[u.Result] = draw.Point{X: u.X + u.W/3, Y: u.Y}
+		right[u.Result] = draw.Point{X: u.X + 2*u.W/3, Y: u.Y}
+		output[u.Result] = draw.Point{X: u.X + u.W/2, Y: u.Y + u.H - 2}
+	}
+	// Bias fans out to opposite operand slots, skipping the busy divider.
+	want := map[draw.Point]draw.Point{
+		left["corrected"]: output["bias"],
+		left["ratio"]:     output["corrected"],
+		right["ratio"]:    output["product"],
+		left["result"]:    output["ratio"],
+		right["result"]:   output["bias"],
+	}
+	for _, wire := range scene.Wires {
+		pts := wire.Points
+		if from, ok := want[wire.Tip]; !ok || len(pts) < 2 || pts[0] != from {
+			t.Fatalf("unexpected wire %+v; remaining inputs: %v", wire, want)
+		}
+		delete(want, wire.Tip)
+		prev, end := pts[len(pts)-2], pts[len(pts)-1]
+		if prev.X != end.X || prev.Y >= end.Y || end.X != wire.Tip.X || end.Y != wire.Tip.Y-6 {
+			t.Fatalf("wire does not descend into its arrowhead: %+v", wire)
+		}
+		for _, unit := range scene.Units {
+			if crosses(pts, unit) {
+				t.Fatalf("wire %+v crosses %q", wire, unit.Result)
+			}
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("unconnected inputs: %v", want)
+	}
+}
+
+func TestDependencyBesideBusyDivider(t *testing.T) {
+	for _, cycle := range []string{"1", "3"} {
+		sched, err := Parse("@hls\n0:\n  + a b -> left\n  / c d -> busy !3\n  * e f -> right\n" + cycle + ":\n  - right left -> difference\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		scene := ComputeLayout(sched)
+		if len(scene.Wires) != 2 || scene.Blocked != 0 {
+			t.Fatalf("cycle %s: expected two visible dependencies", cycle)
+		}
+		consumer := scene.Units[3]
+		for _, wire := range scene.Wires {
+			producer := scene.Units[2] // right feeds the subtraction's left operand
+			if wire.Tip.X == consumer.X+2*consumer.W/3 {
+				producer = scene.Units[0]
+			}
+			if wire.Points[0].X != producer.X+producer.W/2 {
+				t.Fatalf("cycle %s: wrong producer at %v", cycle, wire.Tip)
+			}
+			for _, unit := range scene.Units {
+				if crosses(wire.Points, unit) {
+					t.Fatalf("cycle %s: wire %v runs behind %s", cycle, wire.Points, unit.Result)
+				}
+			}
+		}
+	}
+}
+
 func TestLanesNeverShareARun(t *testing.T) {
 	source := "@hls\n0:\n  + a b -> x\n  + c d -> y\n  + e f -> z\n1:\n  + g h -> q\n3:\n  + x y -> u\n  * z q -> v\n"
 	sched, err := Parse(source)

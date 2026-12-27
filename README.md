@@ -1,6 +1,6 @@
 # The Great Wave
 
-`tgw` turns a text file into a compact SVG. One zero-dependency pure Go (`CGO_ENABLED=0`) binary and embeddable Go library draws four pictures, runs on desktop and Raspberry Pi alike, and builds using only the Go standard library. SVG output and CLI behavior are byte-for-byte verified against the Rust v0.3.0 reference (`222aeec`).
+`tgw` turns a text file into a compact SVG. The CLI and embeddable Go library use only the Go standard library. The optional [local MCP server](#mcp-for-agents) returns the picture and a report of what the diagram describes in one call. All three use the same `.tgw` language and renderer.
 
 | First directive | Picture | SVG root class | Example |
 | --- | --- | --- | --- |
@@ -15,6 +15,7 @@ Use timing diagrams to explain signal relationships, ASM charts to describe cont
 
 - [Download and run](#download-and-run)
 - [Quick start](#quick-start)
+- [MCP for agents](#mcp-for-agents) and [checking a diagram](#checking-a-diagram)
 - [Input format](#input-format) and [writing a file](#writing-a-file)
 - [Render](#render), [command-line reference](#command-line-reference), and [convert](#convert)
 - Language reference: [timing diagrams](#timing-diagrams), [ASM charts](#asm-charts), [HLS schedules](#hls-schedules), and [gate netlists](#gate-netlists)
@@ -25,22 +26,22 @@ Use timing diagrams to explain signal relationships, ASM charts to describe cont
 
 ## Download and run
 
-Download the matching archive from [GitHub Releases](https://github.com/eaSyMaxSU/TheGreatWave/releases/latest). Every download contains a standalone static/self-contained `tgw` executable (`CGO_ENABLED=0`); no Go toolchain, GUI libraries, or source checkout is needed. Extract it and run `tgw` from a terminal, or copy the executable to a directory on your `PATH`. Examples, this README, and the license are included.
+Download the matching archive from [GitHub Releases](https://github.com/eaSyMaxSU/TheGreatWave/releases/latest). Each v1.1.0 archive contains standalone `tgw` and `tgw-mcp` executables, examples, this README and licenses. Extract the archive and put the executables you need on `PATH`. Neither needs a Go toolchain, GUI libraries or a source checkout.
 
 | Platform | Archive | Minimum requirements |
 | --- | --- | --- |
-| Linux x86_64 | `tgw-v1.0.0-linux-amd64.tar.gz` | Linux kernel 3.2+, x86-64 (`GOAMD64=v1`), static binary |
-| Linux ARM64 / Raspberry Pi (64-bit) | `tgw-v1.0.0-linux-arm64.tar.gz` | Linux kernel 3.2+, ARMv8.0-A (`GOARM64=v8.0`), static binary (Pi 3/4/5/Zero 2 W 64-bit) |
-| Linux ARMv7 / Raspberry Pi (32-bit) | `tgw-v1.0.0-linux-armv7.tar.gz` | Linux kernel 3.2+, ARMv7 hard-float (`GOARM=7`), static binary (Pi 2/3/4/Zero 2 W 32-bit) |
-| Windows x86_64 | `tgw-v1.0.0-windows-amd64.zip` | Windows 10 / Server 2016+, x86-64 (`GOAMD64=v1`) |
-| Windows ARM64 | `tgw-v1.0.0-windows-arm64.zip` | Windows 10 / 11 ARM64 (`GOARM64=v8.0`) |
-| macOS Intel (x86_64) | `tgw-v1.0.0-darwin-amd64.tar.gz` | macOS 12 Monterey+, x86-64 (`GOAMD64=v1`) |
-| macOS Apple Silicon (ARM64) | `tgw-v1.0.0-darwin-arm64.tar.gz` | macOS 12 Monterey+, ARM64 (`GOARM64=v8.0`) |
+| Linux x86_64 | `tgw-v1.1.0-linux-amd64.tar.gz` | Linux kernel 3.2+, x86-64 (`GOAMD64=v1`), static binary |
+| Linux ARM64 / Raspberry Pi (64-bit) | `tgw-v1.1.0-linux-arm64.tar.gz` | Linux kernel 3.2+, ARMv8.0-A (`GOARM64=v8.0`), static binary (Pi 3/4/5/Zero 2 W 64-bit) |
+| Linux ARMv7 / Raspberry Pi (32-bit) | `tgw-v1.1.0-linux-armv7.tar.gz` | Linux kernel 3.2+, ARMv7 hard-float (`GOARM=7`), static binary (Pi 2/3/4/Zero 2 W 32-bit) |
+| Windows x86_64 | `tgw-v1.1.0-windows-amd64.zip` | Windows 10 / Server 2016+, x86-64 (`GOAMD64=v1`) |
+| Windows ARM64 | `tgw-v1.1.0-windows-arm64.zip` | Windows 10 / 11 ARM64 (`GOARM64=v8.0`) |
+| macOS Intel (x86_64) | `tgw-v1.1.0-darwin-amd64.tar.gz` | macOS 12 Monterey+, x86-64 (`GOAMD64=v1`) |
+| macOS Apple Silicon (ARM64) | `tgw-v1.1.0-darwin-arm64.tar.gz` | macOS 12 Monterey+, ARM64 (`GOARM64=v8.0`) |
 
 Or install directly with Go (Go 1.27.4 or newer, zero external module dependencies):
 
 ```sh
-CGO_ENABLED=0 go install github.com/eaSyMaxSU/TheGreatWave/cmd/tgw@v1.0.0
+CGO_ENABLED=0 go install github.com/eaSyMaxSU/TheGreatWave/cmd/tgw@v1.1.0
 ```
 
 From an extracted release directory, on macOS, Linux, or Raspberry Pi:
@@ -88,6 +89,82 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
 ```
 
 Install [Go](https://go.dev/dl/) 1.27.4 or newer first (see `go.mod`). Commands below assume `tgw` is on `PATH`; use `./tgw` or `.\tgw.exe` as appropriate for your installation.
+
+## MCP for agents
+
+Point your MCP client at `tgw-mcp` from the archive, using an absolute executable path if the client cannot find it on `PATH`. To install from a checkout, run `CGO_ENABLED=0 go -C mcp install ./cmd/tgw-mcp` at the repository root. Only this separate module uses the [official Go SDK](https://github.com/modelcontextprotocol/go-sdk).
+
+```json
+{"mcpServers":{"tgw":{"command":"tgw-mcp"}}}
+```
+
+The client starts a local process and communicates over stdio. There is no HTTP listener, file access tool or network dependency. `tools/list` publishes the input and output schemas. Pass the complete diagram in `source`, the only required field. Unknown options are rejected.
+
+| Tool | CLI equivalent | Result |
+| --- | --- | --- |
+| `tgw_render` | `tgw -` | Report plus SVG. Optional `theme`: `light` (default) or `dark`. Optional `delivery`: `link` (default) or `inline`. |
+| `tgw_check` | `tgw --check --json` | Full render validation and report, without saving a picture. |
+| `tgw_format` | `tgw --convert` | Canonical `.tgw` in `source` and text, preserving comments. Only checks parsing. |
+
+For “select `a` when `sel=0`, otherwise `b`”, call `tgw_render` directly:
+
+```json
+{"source":"@gtl\nmux sel a b -> y\n"}
+```
+
+Check `structuredContent.facts.gates[0]` for `select: sel`, `data0: a`, `data1: b` and `output: y`. Swapping the data inputs produces another valid picture of the same size. The report exposes that difference, but only the caller knows which circuit was intended.
+
+For a link, pass `structuredContent.uri` (also in the `resource_link` block) to `resources/read` on the **same server process**. Decode `contents[0].blob` from base64 as `image/svg+xml`. Keep large images out of model context by sending them straight to the viewer. A link expires after five minutes or earlier if evicted. Render again if unavailable. Tools-only clients can request `"delivery":"inline"` and read the complete SVG from the last text block.
+
+The server allows two concurrent operations, 1 MiB per incoming JSON-RPC line, 128 KiB of source and 32,768 work units (one per non-dot byte plus 32 per newline). A long clock hold is cheap. SVG is limited to 4 MiB, inline SVG to 32 KiB and formatted text to 64 KiB. Oversized results fail rather than return partial diagrams. At most 32 SVGs totaling 16 MiB are retained in memory. Use the CLI for larger jobs.
+
+### Checking a diagram
+
+`tgw --check` prints dimensions, compact light SVG size and readability warnings. `--check --json` writes the same versioned report as MCP to stdout, including facts. Checks run the writer because some errors, such as a reference to a missing node, only occur during emission. A successful `tgw_render` already includes this check.
+
+```sh
+tgw --check --json examples/gtl.tgw
+tgw --theme dark examples/transfer.tgw -o transfer-dark.svg
+```
+
+Report version 1 contains `kind`, pixel `width` and `height`, SVG `bytes` (excluding any CLI newline), `facts` and optional `warnings`. Ignore unfamiliar optional fields. Look for `facts.omitted` before inferring that something is absent: summaries allow 32 records and a 4 KiB text budget. The source remains authoritative.
+
+| Kind | What to compare with the request |
+| --- | --- |
+| `wvf` | `window` in cycles (end exclusive), lane symbols, period, phase, bus data, node masks and named edges. The lane facts describe the source even when the SVG is cropped. |
+| `asm` | State outputs and each exit's ordered tests, conditional outputs and target. An unconditional exit has no tests. |
+| `hls` | Left and right operands, start, latency and first readable cycle (`start + latency`). |
+| `gtl` | Gate outputs, ordered inputs or named mux pins, and which outputs have no readers (`liveOut`). Operand tokens retain quoting to distinguish names from constants. |
+
+Bus labels below 80% of their estimated natural width trigger a warning. For `bus: x34 => address payload`, `@scale 2` fits both labels. The report suggests the smallest fitting wider scale up to 2400 px when it can preserve the time grid. For cropped, shifted or very wide traces, keep the original and add a labeled detail view. Reports never rewrite the source.
+
+On diagram errors the CLI exits 1 and `--check --json` writes `{ "version": 1, "error": ... }` to stdout. MCP returns the same diagnostic envelope with `isError: true` and a short text explanation. Use the stable `code`, not the wording. `byte` is zero-based; `line` and Unicode `column` start at 1. For example, `node=.a..` with `@edge a->b setup` yields `wave.undefined_node`. Change the mask to `.a.b` only if `b` belongs at cycle 3.
+
+These are four **separate** source inputs, also shown by `tgw --help` and MCP initialization:
+
+```text
+@wvf
+clk: p... ; node=.a.b
+ack: 0.1.
+@edge a->b setup
+
+@asm
+idle:
+  ? start
+    0 idle
+    1 (req=1) run
+run:
+  > idle
+
+@hls
+0:
+  * a b -> p !2
+2:
+  + p c -> y
+
+@gtl
+mux sel a b -> y
+```
 
 ## Input format
 
@@ -139,12 +216,15 @@ A render refuses to replace the diagram with the SVG. The same path, a symlink, 
 | `-i PATH`, `--input PATH` | Alternative to positional `INPUT`; do not supply both. |
 | `-o PATH`, `--output PATH` | Write to a file; omit it or use `-` for stdout. |
 | `--convert` | Write canonical `.tgw` text instead of SVG. |
+| `--check` | Validate through SVG emission and report to stdout. Incompatible with `--convert`, `--output`, `--theme` and `--indent`. |
+| `--json` | With `--check`, return a versioned report or diagram error as JSON. |
+| `--theme NAME` | Render with `light` (default) or `dark`. Only for SVG output. |
 | `-t N`, `--indent N` | SVG indentation in spaces, from 0 to 255; 0 is compact. |
 | `-h`, `--help` | Print usage and language summary. |
 | `-v`, `--version` | Print the package version. |
 | `--` | End option parsing, for example `tgw -- -diagram.tgw`. |
 
-Options with values also accept `--input=diagram.tgw`, `--output=diagram.svg`, and `--indent=2`. Quote paths containing spaces. Output directories must already exist. A successful command exits with status 0; an error exits with status 1 and writes its diagnostic to stderr.
+Options with values also accept `--input=diagram.tgw`, `--output=diagram.svg`, and `--indent=2`. Quote paths containing spaces. Output directories must already exist. Success exits 0. Errors exit 1 and write to stderr, except for diagram errors with `--check --json`. Option and I/O errors always go to stderr.
 
 ```sh
 # Explicit input and formatted SVG output.
@@ -358,7 +438,9 @@ Each band has its cycle number in the left gutter and a usage column on the righ
 
 A card is coloured by its unit: blue for addition and subtraction, violet for multiplication, orange for division. It shows the operation glyph, the expression (`a + b`, `raw − pivot`, `s0 × s1`, `t ÷ n`), and `→` the result.
 
-A result used later is a wire in the producer's colour from the bottom of its card to an arrowhead on that operand's port: the left operand enters a third of the way across the consumer, the right operand two thirds. In the routing zone under each row of cards, every result gets its own horizontal track. A value read more than one cycle later drops through its own lane in the gap beside the consumer, so no two wires share a run and no wire passes through a card. A small square marks each clock edge a wire crosses: one register per cycle the value is held. A dot marks where one result branches to several readers. A result that never appears again is a live-out: an arrow under its card ends in a pill with its name.
+A wire runs from the producer to the operand's port: the left operand enters a third of the way across the consumer, the right operand two thirds. Each result has its own horizontal track. A value read more than one cycle later drops through a lane beside the consumer. If a multi-cycle card hides a wire, the renderer tries another column order and keeps it only if fewer wires are blocked. Cycles and operand order stay fixed. The report warns about any remaining obstruction.
+
+A small square marks each clock edge a wire crosses: one register per cycle the value is held. A dot marks where one result branches to several readers. A result that never appears again is a live-out: an arrow under its card ends in a pill with its name.
 
 Caps: 64 cycles, 32 operators started in one cycle, 256 operators in the file. A latency that would pass cycle 63 is an error. Cycle numbers that do not increase are an error. A cycle header that is indented is `a cycle header starts at column 0`. An operator before any cycle is `an operator belongs to a cycle`. `@hls` takes no arguments. A directive after the first cycle is `directives belong before the cycles`.
 
@@ -564,6 +646,22 @@ ASM boxes, HLS cards, and every pill sit on a pixel grid. Text plus padding is s
 
 ## Performance
 
+### CLI and MCP latency
+
+Run `GOMAXPROCS=1 python3 scripts/bench-agent.py` with both v1.1.0 binaries on `PATH` (or pass `--cli` and `--server`). The Python 3.9+ harness checks CLI/MCP report and image agreement, a one-edit repair and a reversed mux. These fixed inputs test the interface, not a model's ability to generate source. The script prints p50/p95 times, response sizes and, on Linux, peak server RSS.
+
+On Linux amd64 with Go 1.27.4, one warm-up and 100 samples per input, these were p95 times in milliseconds. The CLI starts a process for each SVG. MCP starts once per workload. Total includes fetching and decoding the image in the client, measured per request rather than by adding percentiles.
+
+| Workload | Fresh CLI | Warm tool | Fetch | MCP total | Tool reply bytes (median) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Transfer | 1.80 | 0.90 | 0.65 | 1.58 | 710 |
+| ASM | 1.91 | 1.01 | 0.68 | 1.64 | 862 |
+| HLS | 1.84 | 0.87 | 0.67 | 1.61 | 925 |
+| Gates | 1.76 | 0.74 | 0.54 | 1.22 | 589 |
+| 1,000 bus values | 3.50 | 1.93 | 5.56 | 7.03 | 1,481 |
+
+For the 359,042-byte bus SVG, fetching the image costs more than rendering it. Use the report alone to check a draft, `@bounds` to show a detail, or the CLI to export a large SVG directly. The historical Rust comparisons below cover the original Go release.
+
 `tgw` v1.0.0 is written in pure Go (`CGO_ENABLED=0`, zero external dependencies, zero `unsafe`) with byte-for-byte SVG and `--convert` output identical to the Rust v0.3.0 reference (`222aeec`).
 
 Measured on the same machine (**Intel Core Ultra 5 250K Plus, Windows amd64**), single-threaded (`GOMAXPROCS=1` for Go, release `opt-level=3`/`lto=fat`/`strip=symbols` on `rustc 1.98.0` for Rust, `go1.27.4` for Go), verifying byte-for-byte SVG and `--convert` parity outside the timed region:
@@ -623,7 +721,7 @@ cargo run --locked --release --example long_wave
 
 Use the Go library (`github.com/eaSyMaxSU/TheGreatWave`) for in-process SVG rendering, or the [CLI from another language or an AI agent](#use-from-other-languages-and-ai-agents). Both use the same pure-Go parser, layout, and SVG writers for all four diagram types; callers supply the description, not coordinates or wire routes.
 
-The library provides one-shot rendering and a reusable `*tgw.Diagram`. The CLI uses these same implementations. Parsed models, layout geometry, and drawing primitives live under `internal/` so applications do not depend on routing internals. There is no public graph-builder, Python binding, JavaScript binding, or JSON protocol.
+The library provides one-shot rendering and a reusable `*tgw.Diagram`. Parsed models, layout geometry, and drawing primitives live under `internal/`. The CLI and MCP server share the [report contract](#checking-a-diagram). Rendering without a report does not collect facts.
 
 ```go
 svg, err := tgw.Render("@wvf\nclk: P...\ndata: x3.4 => ready done")
@@ -640,9 +738,12 @@ canonical, err := tgw.ToTGW("clk: p...")
 | `tgw.RenderThemed` | `func(source string, out *[]byte, indent uint8, s *Scheme) error` | SVG with a `*tgw.Scheme`, including `&tgw.Light` and `&tgw.Dark`. |
 | `tgw.ToTGW` | `func(source string) (string, error)` | Canonical source, not SVG or a translation to another diagram type. |
 | `tgw.Parse` | `func(source string) (*Diagram, error)` | Owned parsed diagram with lazily cached, palette-independent layout. |
+| `tgw.Check` | `func(source string) (Report, error)` | Validate through SVG emission. Call `d.Check()` for an already parsed diagram. |
+| `d.RenderWithReport` | `func(out *[]byte, indent uint8, s *Scheme) (Report, error)` | Produce both the SVG and report for this palette and indentation in one render. |
+| `tgw.Diagnose` | `func(source string, err error) Diagnostic` | Translate the original error into a code, byte offset, line, column, message and repair hint. |
 | `tgw.TextWidth` | `func(s string, size float64) float64` | Estimated advance width matching layout metrics. |
 | `tgw.Light`, `tgw.Dark` | `tgw.Scheme` (`scheme.Scheme`) | Built-in light and dark palettes. |
-| `tgw.Version` | `const Version = "1.0.0"` | Package and CLI version string. |
+| `tgw.Version`, `tgw.ReportVersion` | `"1.1.0"`, `1` | Renderer release and independent JSON report version. |
 
 `Render`, `RenderInto`, and `ToTGW` accept all four pictures. `RenderOpts` indents the SVG. `RenderThemed` takes `&tgw.Light`, `&tgw.Dark`, or a custom `*tgw.Scheme`. `Render` and `RenderOpts` always write the default light palette. On error (including invalid UTF-8 or a delayed wave layout error after a successful `Parse`), `*out` is cleared to an empty slice. Invalid paths, excessive nesting, non-finite timing, and out-of-range geometry return `*tgw.Error` with a byte `Offset` and `Message`.
 
@@ -651,7 +752,7 @@ canonical, err := tgw.ToTGW("clk: p...")
 ### Add the library to a Go application
 
 ```sh
-go get github.com/eaSyMaxSU/TheGreatWave@v1.0.0
+go get github.com/eaSyMaxSU/TheGreatWave@v1.1.0
 ```
 
 The module requires Go 1.27.4 or newer, has zero external dependencies, and builds with `CGO_ENABLED=0`.
@@ -784,6 +885,8 @@ Use the CLI when you want ready-made `path:line:column` diagnostics. Embed the l
 
 ### Use from other languages and AI agents
 
+Use [MCP](#mcp-for-agents) for a persistent local tool with structured results, or `tgw --check --json` for a report in a shell pipeline.
+
 The portable integration is a subprocess: send UTF-8 `.tgw` text on stdin and read SVG from stdout. Pass arguments as an array rather than interpolating generated text into a shell command. For example, with `tgw` on `PATH`:
 
 ```python
@@ -842,23 +945,11 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0 go build -trimpath -ldflags="
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
 ```
 
-To cut a release manually: keep the release tag (such as `v1.0.0`) aligned with `const Version` in `tgw.go`, run the verification commands in [Checks](#checks), build the 7 release targets listed below with `CGO_ENABLED=0 -trimpath -ldflags="-s -w"`, package each binary with `README.md`, `LICENSE`, and `examples/*.tgw` into its archive, smoke-test the extracted executable outside the source tree, generate `SHA256SUMS`, and upload the archives and checksums to GitHub Releases.
+For a manual release, match the tag to `tgw.Version` and run [Checks](#checks). Build both `./cmd/tgw` and, from `mcp/`, `./cmd/tgw-mcp` for the seven targets with `CGO_ENABLED=0` and `-trimpath -ldflags="-s -w"`. Include both binaries, `README.md`, `LICENSE`, third-party notices and `examples/*.tgw` in each archive. Smoke-test extracted binaries, generate `SHA256SUMS` and upload the archives and checksums to GitHub Releases.
 
 ## Platforms
 
-Cross-compilation proves that Go produces a binary for a target; it does **not** prove native runtime compatibility or performance. The table below records the actual local verification level for each first-class target (OS/kernel/CPU minimums follow [Go's Minimum Requirements](https://go.dev/wiki/MinimumRequirements) for Go 1.27):
-
-| Target | Release archive | Local v1.0.0 release host (Windows amd64) | Minimum OS / Kernel / CPU |
-| --- | --- | --- | --- |
-| `linux/amd64` | `tgw-v1.0.0-linux-amd64.tar.gz` | **build-only** | Linux kernel 3.2+, x86-64 (`GOAMD64=v1`), static binary |
-| `linux/arm64` | `tgw-v1.0.0-linux-arm64.tar.gz` | **build-only** | Linux kernel 3.2+, ARMv8.0-A (`GOARM64=v8.0`), static binary (Raspberry Pi 3/4/5/Zero 2 W 64-bit) |
-| `linux/arm` (`GOARM=7`) | `tgw-v1.0.0-linux-armv7.tar.gz` | **build-only** | Linux kernel 3.2+, ARMv7 hard-float (`GOARM=7`), static binary (Raspberry Pi 2/3/4/Zero 2 W 32-bit) |
-| `windows/amd64` | `tgw-v1.0.0-windows-amd64.zip` | **native-tested** (full suite + CLI smoke) | Windows 10 / Server 2016+, x86-64 (`GOAMD64=v1`) |
-| `windows/arm64` | `tgw-v1.0.0-windows-arm64.zip` | **build-only** | Windows 10 / 11 ARM64 (`GOARM64=v8.0`) |
-| `darwin/amd64` | `tgw-v1.0.0-darwin-amd64.tar.gz` | **build-only** | macOS 12 Monterey+, x86-64 (`GOAMD64=v1`) |
-| `darwin/arm64` | `tgw-v1.0.0-darwin-arm64.tar.gz` | **build-only** | macOS 12 Monterey+, ARM64 (`GOARM64=v8.0`) |
-
-Additionally, `windows/386` (32-bit arithmetic & bounds checks via WoW64) is **native-tested** locally, and the remaining 10 `linux/*` targets in `go tool dist list` (`386`, `loong64`, `mips`, `mips64`, `mips64le`, `mipsle`, `ppc64`, `ppc64le`, `riscv64`, `s390x`) are **build-only** verified under `CGO_ENABLED=0`. Native smoke testing on the target OS/hardware (including real Raspberry Pi boards) is recommended when deploying cross-compiled binaries. CRLF sources render the same picture as LF on every platform.
+See [Download and run](#download-and-run) for the archive names and [Go's minimum requirements](https://go.dev/wiki/MinimumRequirements) for OS and CPU support. Release notes distinguish native runs, emulation and cross-compilation. A successful build alone does not establish runtime compatibility or performance. CRLF sources render the same picture as LF.
 
 ## Troubleshooting
 
@@ -884,7 +975,12 @@ GOOS=linux GOARCH=arm GOARM=7 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=1 go test -race -count=1 ./...   # on platforms with a C compiler
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tgw ./cmd/tgw
+go -C mcp vet ./...
+go -C mcp test -count=1 ./...  # includes a real stdio client and resource reads
+go -C mcp test -race ./...
 ```
+
+To extend the language, keep each kind's parser, formatter, layout, writer and report collector together. Add optional semantic fields in `internal/report`, dispatch from `Diagram`, add a runnable input in `internal/guide` and cover the result in the shared contract tests. New diagram kinds use the same three tools and CLI operations.
 
 Fuzzing (both malformed inputs and structured grammar-valid variations):
 
@@ -911,7 +1007,7 @@ Browser QA is optional and uses a Playwright install that is not part of the Go 
 node scripts/visual-check.cjs /tmp/tgw-visual
 ```
 
-Set `PLAYWRIGHT_MODULE` and `BROWSER_EXECUTABLE` when they are not on the default paths. The script checks SVG references and text bounds, then saves 1× and 2× screenshots.
+Set `PLAYWRIGHT_MODULE` and `BROWSER_EXECUTABLE` when they are not on the default paths. The script checks references and text bounds, then saves 1× and 2× screenshots. `report.json` lists overlapping glyphs and labels compressed below 80% of their browser-measured width. Set `TGW_VISUAL_STRICT=1` to fail on these warnings too. Pass additional light and dark SVGs with distinct filenames after the output directory.
 
 ## License
 

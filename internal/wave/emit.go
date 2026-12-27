@@ -124,7 +124,7 @@ func computeLayout(doc *Doc) (*Layout, *errs.Error) {
 			if tickPtr.Kind == scan.TickSeries {
 				endVal := tickPtr.Offset + tickPtr.Step*(xmax/(2.0*float64(doc.HScale))+1.0)
 				if math.IsNaN(endVal) || math.IsInf(endVal, 0) {
-					return nil, errs.New(0, "tick series exceeds finite range")
+					return nil, errs.New(0, "tick series exceeds finite range").With("wave.tick_overflow", "Reduce the tick start or step, or narrow @bounds.")
 				}
 			}
 		}
@@ -259,6 +259,10 @@ func collectWaveDefs(pats []pat, skip, end int64, hatch *bool, clocks *[]clockKe
 			}
 		}
 	}
+}
+
+func labelRoom(span float64) float64 {
+	return math.Max(span-10, 1)
 }
 
 func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.Scheme) ([]byte, *errs.Error) {
@@ -416,7 +420,7 @@ func writeThemed(doc *Doc, layout *Layout, out []byte, indent uint8, s *scheme.S
 					paint.body = append(paint.body, `" y="`...)
 					paint.body = svgw.AppendI64(paint.body, scan.YM)
 					paint.body = append(paint.body, `" text-anchor="middle" xml:space="preserve"`...)
-					room := math.Max(w.markerWidths[i]-10.0, 1.0)
+					room := labelRoom(w.markerWidths[i])
 					if width.TextWidth(lbl, 12.0) > room {
 						paint.body = append(paint.body, ` textLength="`...)
 						paint.body = svgw.AppendF64(paint.body, room)
@@ -735,7 +739,7 @@ func writeArcs(paint *wavePaint, offsets *offsetList, doc *Doc, events []evPoint
 					edgeSentence(edge),
 					strings.Join(missing, " and "),
 					nodes,
-				)
+				).With("wave.undefined_node", "Name "+strings.Join(missing, " and ")+" in a node mask at the intended cycle.")
 			}
 			if math.Max(a.x, b.x) < 0.0 || math.Min(a.x, b.x) > plotWidth {
 				continue

@@ -891,7 +891,7 @@ func waveSymErr(full string, i, waveAt int, quoted bool) *errs.Error {
 	if quoted {
 		offset = waveAt
 	}
-	return errs.New(offset, fmt.Sprintf("unknown wave symbol %s; expected %s", rustDebugRune(c), waveSymbols))
+	return errs.Errorf(offset, "unknown wave symbol %s; expected %s", rustDebugRune(c), waveSymbols).With("wave.invalid_symbol", "Use a listed wave symbol. Put bus labels after =>.")
 }
 
 func rustDebugRune(r rune) string {

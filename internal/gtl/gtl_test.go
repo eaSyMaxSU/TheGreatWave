@@ -199,6 +199,60 @@ func TestMuxSelectEntersFromBelow(t *testing.T) {
 	}
 }
 
+func TestMuxWiresReachOrderedPinsAroundInterveningGate(t *testing.T) {
+	net, err := Parse(`@gtl
+and a b -> raw
+not raw -> inverted
+nand c d -> select
+mux select inverted raw -> y
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scene := ComputeLayout(net)
+	if len(scene.Gates) != 4 || len(scene.Gates[3].Data) != 2 {
+		t.Fatalf("expected three drivers and a two-input mux, got %+v", scene.Gates)
+	}
+	raw, inverted, sel, mux := scene.Gates[0], scene.Gates[1], scene.Gates[2], scene.Gates[3]
+	// The inverted outputs leave from the bubble centers. Raw must skip the NOT
+	// and reach the lower (1) pin, not the upper (0) pin nearest its producer.
+	selectPin := draw.Point{X: mux.X + mux.W/2, Y: mux.Y + mux.H - 8}
+	want := map[draw.Point]draw.Point{
+		selectPin:                      {X: sel.X + sel.W + bubbleRadius, Y: sel.Y + sel.H/2},
+		{X: mux.X + 4, Y: mux.Data[0]}: {X: inverted.X + inverted.W + bubbleRadius, Y: inverted.Y + inverted.H/2},
+		{X: mux.X + 4, Y: mux.Data[1]}: {X: raw.X + raw.W - 2, Y: raw.Y + raw.H/2},
+	}
+	for _, path := range scene.Wires {
+		if len(path) < 2 {
+			t.Fatalf("incomplete wire: %v", path)
+		}
+		end := path[len(path)-1]
+		if end.X < mux.X || end.X > mux.X+mux.W {
+			continue // Not a mux input.
+		}
+		if from, ok := want[end]; !ok || path[0] != from {
+			t.Fatalf("unexpected mux wire %v; remaining pins: %v", path, want)
+		}
+		delete(want, end)
+		if end == selectPin {
+			// Only the last, upward stub may enter the slanted bottom edge.
+			path = path[:len(path)-1]
+			if below := path[len(path)-1]; below.X != end.X || below.Y <= mux.Y+mux.H {
+				t.Fatalf("select pin %v not reached from below: %v", end, path)
+			}
+		}
+		for i := range scene.Gates {
+			gate := &scene.Gates[i]
+			if hitsBody(path, gate, gate.Kind == KindMux && end != selectPin) {
+				t.Fatalf("mux wire %v crosses gate %+v", path, gate)
+			}
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("unconnected mux pins: %v", want)
+	}
+}
+
 func assertIntegerGeometry(t *testing.T, svg, name string) {
 	t.Helper()
 	for _, part := range strings.Split(svg, "<rect ")[1:] {

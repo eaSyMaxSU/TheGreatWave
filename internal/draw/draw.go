@@ -300,7 +300,11 @@ func Wire(out []byte, points []Point, radius int64, stroke string) []byte {
 
 func writeWireSimplified(out []byte, points []Point, radius int64, stroke string) []byte {
 	need := 64 + len(points)*24
-	out = slices.Grow(out, need)
+	if cap(out)-len(out) < need {
+		// Amortize copying across a run of wires when the scene estimate
+		// runs short. Retained buffers with enough room need no growth.
+		out = slices.Grow(out, max(need, len(out)))
+	}
 	out = append(out, `<path d="`...)
 	out = appendRounded(out, points, radius)
 	out = append(out, `" fill="none" stroke="`...)

@@ -2,7 +2,8 @@
 'use strict';
 
 // Optional browser QA; no packages are added to the renderer's dependencies.
-//   node scripts/visual-check.cjs [/tmp/tgw-visual]
+//   node scripts/visual-check.cjs [/tmp/tgw-visual [extra.svg ...]]
+// TGW_VISUAL_STRICT=1 makes readability warnings fail the run as well.
 // Set PLAYWRIGHT_MODULE to an installed Playwright module/package path and
 // BROWSER_EXECUTABLE to a Chromium-family executable when using local installs.
 
@@ -13,6 +14,127 @@ function escapeHtml(value) {
   return value.replace(/[&<>"']/g, character => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   })[character]);
+}
+
+// Runs in Chromium after the SVG's fonts have loaded.
+async function inspectLabels() {
+  const svg = document.querySelector('body > svg');
+  const canvas = svg.getBoundingClientRect();
+  const tolerance = 1.5; // CSS pixels, independent of device scale.
+  const outside = [];
+  const warnings = [];
+  const labels = [];
+  let clippedText = 0;
+  for (const text of svg.querySelectorAll('text')) {
+    // A label includes its own spans; do not compare it with its children.
+    if (!text.textContent.trim() || text.parentElement.closest('text, defs, clipPath, symbol')) continue;
+    const bounds = text.getBoundingClientRect();
+    if (!bounds.width || !bounds.height || !text.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    const box = {
+      text: text.textContent,
+      x: bounds.left - canvas.left,
+      y: bounds.top - canvas.top,
+      width: bounds.width,
+      height: bounds.height,
+    };
+    labels.push({ text, box });
+    // A waveform viewport may crop a bus or node label intentionally. Exempt
+    // it only from the outer bounds check, not the readability checks.
+    let clipped = false;
+    for (let parent = text; parent && parent !== svg; parent = parent.parentElement) {
+      if (getComputedStyle(parent).clipPath !== 'none') {
+        clipped = true;
+        break;
+      }
+    }
+    if (clipped) clippedText++;
+    else if (bounds.left < canvas.left - tolerance || bounds.top < canvas.top - tolerance ||
+             bounds.right > canvas.right + tolerance || bounds.bottom > canvas.bottom + tolerance) {
+      outside.push(box);
+    }
+  }
+
+  // Only rasterize candidates. Preserve the label's transforms, inherited
+  // typography and clips, but not the opaque paper or other graphics.
+  const definitions = svg.querySelectorAll('defs, clipPath:not(defs *), style:not(defs *)');
+  async function imageOf(label) {
+    if (label.image) return label.image;
+    let branch = label.text.cloneNode(true);
+    for (let parent = label.text.parentElement; parent !== svg; parent = parent.parentElement) {
+      const group = parent.cloneNode(false);
+      group.append(branch);
+      branch = group;
+    }
+    const isolated = svg.cloneNode(false);
+    for (const def of definitions) isolated.append(def.cloneNode(true));
+    isolated.append(branch);
+    const image = new Image();
+    image.src = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(isolated))}`;
+    await image.decode();
+    label.image = image;
+    return image;
+  }
+
+  // Intersect actual glyph ink, not font boxes: whitespace, rotated text
+  // and clipped-away portions of labels must not trigger collisions.
+  const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const scale = window.devicePixelRatio;
+  async function hasInk(a, b = a) {
+    const left = Math.floor(Math.max(a.box.x, b.box.x, 0) * scale);
+    const top = Math.floor(Math.max(a.box.y, b.box.y, 0) * scale);
+    const right = Math.ceil(Math.min(a.box.x + a.box.width, b.box.x + b.box.width, canvas.width) * scale);
+    const bottom = Math.ceil(Math.min(a.box.y + a.box.height, b.box.y + b.box.height, canvas.height) * scale);
+    if (right <= left || bottom <= top) return false;
+    ctx.canvas.width = right - left;
+    ctx.canvas.height = bottom - top;
+    ctx.setTransform(scale, 0, 0, scale, -left, -top);
+    ctx.drawImage(await imageOf(a), 0, 0, canvas.width, canvas.height);
+    if (a !== b) {
+      ctx.globalCompositeOperation = 'source-in';
+      ctx.drawImage(await imageOf(b), 0, 0, canvas.width, canvas.height);
+    }
+    const pixels = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height).data;
+    // Ignore pairs whose only shared pixels are antialiased fringes.
+    const minimumAlpha = a === b ? 1 : 64;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] >= minimumAlpha) return true;
+    }
+    return false;
+  }
+
+  // Measure in SVG user units with the same fonts and shaping, never from
+  // the width of the visible crop or the screen box of a rotated label.
+  // Spacing alone cannot compress a single character.
+  const constrained = labels.filter(({ text }) => text.hasAttribute('textLength') &&
+    (text.getAttribute('lengthAdjust') === 'spacingAndGlyphs' || text.getNumberOfChars() > 1));
+  for (const label of constrained) {
+    label.probe = label.text.cloneNode(true);
+    label.probe.removeAttribute('textLength');
+    label.text.after(label.probe);
+  }
+  for (const label of constrained) label.naturalWidth = label.probe.getComputedTextLength();
+  for (const label of constrained) label.probe.remove();
+  for (const label of constrained) {
+    const { box, text, naturalWidth } = label;
+    // Chromium reports the unadjusted glyph advance for spacing-only text.
+    // Compare the requested length and cutoff at SVGLength's float precision.
+    const textLength = text.textLength.baseVal.value;
+    if (textLength < Math.fround(naturalWidth * 0.8) && await hasInk(label)) {
+      warnings.push({ type: 'compression', label: box, textLength, naturalWidth, ratio: textLength / naturalWidth });
+    }
+  }
+
+  labels.sort((a, b) => a.box.x - b.box.x);
+  for (const [i, a] of labels.entries()) {
+    for (let j = i + 1; j < labels.length; j++) {
+      const b = labels[j];
+      if (b.box.x >= a.box.x + a.box.width) break;
+      if (b.box.y >= a.box.y + a.box.height || a.box.y >= b.box.y + b.box.height) continue;
+      if (await hasInk(a, b)) warnings.push({ type: 'collision', labels: [a.box, b.box] });
+    }
+  }
+  const checkedText = labels.length - clippedText;
+  return { width: canvas.width, height: canvas.height, checkedText, clippedText, outside, warnings };
 }
 
 async function main(outputDirectory = process.argv[2] || '/tmp/tgw-visual', extras = process.argv.slice(3)) {
@@ -35,6 +157,8 @@ async function main(outputDirectory = process.argv[2] || '/tmp/tgw-visual', extr
     headless: true,
     ...(process.env.BROWSER_EXECUTABLE ? { executablePath: process.env.BROWSER_EXECUTABLE } : {}),
   });
+  const strict = process.env.TGW_VISUAL_STRICT === '1';
+  const warnings = [];
   const failures = [];
   const results = [];
   await fs.mkdir(directory, { recursive: true });
@@ -88,7 +212,8 @@ async function main(outputDirectory = process.argv[2] || '/tmp/tgw-visual', extr
       for (const error of result.errors) failures.push(`${fixture.name}: ${error}`);
       for (const id of result.ids) {
         const owner = owners.get(id);
-        if (owner && owner.source !== fixture.source) {
+        // An extra CLI render may differ from a snapshot only by its final newline.
+        if (owner && owner.source.trimEnd() !== fixture.source.trimEnd()) {
           failures.push(`${fixture.name}: id ${id} collides with different document ${owner.name}`);
         } else if (!owner) {
           owners.set(id, fixture);
@@ -110,44 +235,8 @@ async function main(outputDirectory = process.argv[2] || '/tmp/tgw-visual', extr
         if (results[index].errors.length) continue;
         await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:#fff}body>svg{display:block}</style></head><body>${fixture.source}</body></html>`);
         await page.evaluate(() => document.fonts.ready);
-        const layout = await page.evaluate(() => {
-          const svg = document.querySelector('body > svg');
-          const canvas = svg.getBoundingClientRect();
-          const tolerance = 1.5; // CSS pixels, independent of device scale.
-          const outside = [];
-          let checkedText = 0;
-          let clippedText = 0;
-          for (const text of svg.querySelectorAll('text')) {
-            if (!text.textContent.trim()) continue;
-            let clipped = false;
-            for (let parent = text; parent && parent !== svg; parent = parent.parentElement) {
-              if (getComputedStyle(parent).clipPath !== 'none') {
-                clipped = true;
-                break;
-              }
-            }
-            // Bus/node labels can intentionally be clipped to a waveform
-            // viewport. Names, captions, group labels, and ticks must fit.
-            if (clipped) {
-              clippedText += 1;
-              continue;
-            }
-            const bounds = text.getBoundingClientRect();
-            if (!bounds.width || !bounds.height || getComputedStyle(text).visibility === 'hidden') continue;
-            checkedText += 1;
-            if (bounds.left < canvas.left - tolerance || bounds.top < canvas.top - tolerance ||
-                bounds.right > canvas.right + tolerance || bounds.bottom > canvas.bottom + tolerance) {
-              outside.push({
-                text: text.textContent,
-                x: bounds.left - canvas.left,
-                y: bounds.top - canvas.top,
-                width: bounds.width,
-                height: bounds.height,
-              });
-            }
-          }
-          return { width: canvas.width, height: canvas.height, checkedText, clippedText, outside };
-        });
+        const { warnings: issues, ...layout } = await page.evaluate(inspectLabels);
+        for (const issue of issues) warnings.push({ fixture: fixture.name, scale, ...issue });
         for (const text of layout.outside) {
           failures.push(`${fixture.name} at ${scale}x: text outside canvas: ${JSON.stringify(text)}`);
         }
@@ -180,12 +269,13 @@ async function main(outputDirectory = process.argv[2] || '/tmp/tgw-visual', extr
   } finally {
     await browser.close();
   }
-  const report = { browser: browser.browserType().name(), fixtures: results, failures };
+  const report = { browser: browser.browserType().name(), fixtures: results, strict, warnings, failures };
   await fs.writeFile(path.join(directory, 'report.json'), `${JSON.stringify(report, null, 2)}\n`);
   console.log(`${fixtures.length} SVG fixtures checked at 1x and 2x; screenshots and report: ${directory}`);
-  if (failures.length) {
+  if (warnings.length) console.warn(`${warnings.length} readability warning(s); see report.json for labels and measurements.`);
+  if (failures.length || (strict && warnings.length)) {
     for (const failure of failures) console.error(failure);
-    throw new Error(`Visual validation failed with ${failures.length} issue(s)`);
+    throw new Error(`Visual validation failed with ${failures.length + (strict ? warnings.length : 0)} issue(s)`);
   }
   console.log('XML, fragment references, document IDs, and unclipped text bounds passed.');
   return report;
